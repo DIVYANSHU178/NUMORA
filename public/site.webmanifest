@@ -1,0 +1,26 @@
+{
+  "name": "NUMORA — Generative Typography Portrait Studio",
+  "short_name": "NUMORA",
+  "description": "Local-first studio that transforms photographs into animated full-colour typographic portraits in your browser.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#07080B",
+  "theme_color": "#07080B",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/favicon-32x32.png",
+      "sizes": "32x32",
+      "type": "image/png"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}

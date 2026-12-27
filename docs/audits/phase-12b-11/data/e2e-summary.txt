@@ -1,0 +1,11 @@
+﻿
+  âœ“   5 [chromium] â€º tests\e2e\phase11DemoSamples.spec.ts:93:3 â€º NUMORA Phase 11.3 Curated Local Demo Portraits & Sample 
+Picker E2E â€º covers keyboard navigation, crop, custom-vs-sample replacement, rapid selection, failed fetch recovery, and 
+mobile viewport (5.0s)
+  âœ“  15 [chromium] â€º tests\e2e\phase4Renderer.spec.ts:254:3 â€º NUMORA Phase 4 WebGL2 Renderer, Fallback, Recovery & Studio 
+E2E â€º F4-01: preserves original SHADER_COMPILE_FAILED error without masking via Canvas2D on WebGL2-locked canvas (3.5s)
+      "prematureErrorCode": "ENCODING_FAILED",
+  1 failed
+  39 passed (5.7m)
+
+

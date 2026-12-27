@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="NUMORA mark">
+  <!-- Generative Bezier particle assembly arcs -->
+  <path d="M16 46 C16 26, 22 18, 30 18" stroke="#7C6AF6" stroke-width="3.2" stroke-linecap="round" stroke-opacity="0.7" />
+  <path d="M34 46 C42 46, 48 38, 48 18" stroke="#7C6AF6" stroke-width="3.2" stroke-linecap="round" stroke-opacity="0.7" />
+  <path d="M18 18 C28 18, 36 46, 46 46" stroke="#C8C0FF" stroke-width="3.6" stroke-linecap="round" />
+
+  <!-- Outer glyph-matrix lattice points -->
+  <rect x="12" y="43" width="8" height="8" rx="2.5" fill="#7C6AF6" />
+  <rect x="12" y="13" width="8" height="8" rx="2.5" fill="#C8C0FF" />
+  <rect x="44" y="13" width="8" height="8" rx="2.5" fill="#C8C0FF" />
+  <rect x="44" y="43" width="8" height="8" rx="2.5" fill="#7C6AF6" />
+
+  <!-- Settling focal glyph particles (warm amber focal nod matching studio timeline) -->
+  <circle cx="32" cy="32" r="4.5" fill="#E0B76B" />
+  <circle cx="32" cy="15" r="2.6" fill="#C8C0FF" fill-opacity="0.85" />
+  <circle cx="32" cy="49" r="2.6" fill="#7C6AF6" fill-opacity="0.85" />
+  <circle cx="16" cy="32" r="2.4" fill="#A0A5B0" fill-opacity="0.75" />
+  <circle cx="48" cy="32" r="2.4" fill="#A0A5B0" fill-opacity="0.75" />
+</svg>

@@ -1,0 +1,46 @@
+# Dependencies & generated build output
+node_modules/
+dist/
+dist-ssr/
+*.local
+.vite/
+.cache/
+
+# Test & verification artifacts
+coverage/
+playwright-report/
+test-results/
+
+# Secrets, environment files & local logs
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+debug.log
+
+# Local editor & agent runtime metadata
+.vscode/
+.idea/
+.github/modernize/
+.DS_Store
+Thumbs.db
+
+# Personal local benchmark photographs (kept locally, excluded from public Git)
+demo/
+
+# Heavy binary audit evidence (kept intact locally; Markdown audit reports remain eligible)
+docs/audits/**/*.png
+docs/audits/**/*.jpg
+docs/audits/**/*.jpeg
+docs/audits/**/*.webp
+docs/audits/**/*.gif
+docs/audits/**/*.mp4
+docs/audits/**/*.webm
+docs/audits/**/*.svg
+docs/audits/**/*.json
+docs/audits/**/exports/
+docs/audits/**/renders/
+docs/audits/**/comparison-sheets/
+docs/audits/**/regional-crops/
+docs/audits/**/screenshots/

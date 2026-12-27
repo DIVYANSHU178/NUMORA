@@ -1,0 +1,114 @@
+@import './fonts.css';
+@import 'tailwindcss';
+
+:root {
+  --numora-bg-primary: #07080b;
+  --numora-bg-secondary: #0d0f14;
+  --numora-bg-elevated: #12151c;
+  --numora-bg-interactive: #171b24;
+  --numora-text-primary: #f1f2f4;
+  --numora-text-secondary: #a0a5b0;
+  --numora-text-muted: #8e96a4;
+  --numora-border-subtle: #242832;
+  --numora-border-strong: #323846;
+  --numora-accent: #7c6af6;
+  --numora-accent-fill: #5b49e6;
+  --numora-accent-hover: #6857ee;
+  --numora-accent-soft: rgba(124, 106, 246, 0.14);
+  --numora-danger: #f06a72;
+  --numora-warning: #e5b567;
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+  margin: 0;
+  background-color: var(--numora-bg-primary);
+  color: var(--numora-text-primary);
+  font-family:
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+.studio-canvas-grid {
+  background-color: #090b10;
+  background-image:
+    radial-gradient(circle at 50% 45%, rgba(124, 106, 246, 0.06), transparent 62%),
+    linear-gradient(to right, rgba(255, 255, 255, 0.024) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.024) 1px, transparent 1px);
+  background-size:
+    100% 100%,
+    32px 32px,
+    32px 32px;
+}
+
+.studio-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.studio-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.studio-scrollbar::-webkit-scrollbar-thumb {
+  background: #272c38;
+  border-radius: 9999px;
+}
+
+.studio-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #384052;
+}
+
+.numora-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 9999px;
+  background: #252a36;
+  outline: none;
+}
+
+.numora-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #f1f2f4;
+  border: 2px solid var(--numora-accent);
+  cursor: pointer;
+  transition: transform 140ms ease;
+}
+
+.numora-range::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+.numora-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #f1f2f4;
+  border: 2px solid var(--numora-accent);
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

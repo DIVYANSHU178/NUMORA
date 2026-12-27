@@ -1,0 +1,23 @@
+Copyright (c) 2026 Divyanshu. All rights reserved.
+
+This repository contains proprietary source code and original brand assets
+for NUMORA — Generative Typography Portrait Studio.
+
+Public visibility of this repository does NOT grant any license, permission, or
+right to use, copy, modify, merge, publish, distribute, sublicense, sell, or
+otherwise exploit any portion of the original source code, documentation, or
+brand assets without explicit prior written permission from the copyright holder.
+
+THIRD-PARTY COMPONENTS
+
+This project bundles third-party open-source assets and libraries that remain
+governed solely by their own respective licenses:
+
+- Self-hosted fonts under `public/fonts/` — SIL Open Font License 1.1 (see
+  `public/fonts/LICENSES.md` and individual `LICENSE-*-OFL.txt` files).
+- Face detection cascade `public/models/facefinder` — MIT License (see
+  `public/models/LICENSE-PICO-MIT.txt`).
+- npm runtime and development dependencies — governed by their respective
+  upstream licenses as recorded in `package-lock.json`.
+
+No ownership is claimed over any third-party component.

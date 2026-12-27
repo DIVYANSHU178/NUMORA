@@ -1,0 +1,206 @@
+Duration: 5m45s
+Command exited with code 1.
+
+Command output:
+
+> numora@0.1.0 test:e2e
+> playwright test
+
+
+Running 40 tests using 1 worker
+
+  ✘   1 [chromium] › tests\e2e\phase0FidelityBaseline.spec.ts:534:1 › Deterministic portrait fidelity baseline across 16 tier/sample cases + neutral control (32.7s)
+  ✓   2 [chromium] › tests\e2e\phase10QaWorkflow.spec.ts:24:3 › NUMORA Phase 10 Comprehensive QA, StrictMode Dev & End-to-End Workflows › P10-01 StrictMode regression: npm run dev (StrictMode) keeps AnimationController READY and functional for portrait generation, playback & style switch (8.0s)
+  ✓   3 [chromium] › tests\e2e\phase10QaWorkflow.spec.ts:63:3 › NUMORA Phase 10 Comprehensive QA, StrictMode Dev & End-to-End Workflows › executes complete upload formats (PNG/JPEG/WEBP/drag-drop/rejections), typography modes, P10-02 JSON hardening, responsive viewports, zero storage, and repeated sessions (6.4s)
+  ✓   4 [chromium] › tests\e2e\phase11DemoSamples.spec.ts:29:3 › NUMORA Phase 11.3 Curated Local Demo Portraits & Sample Picker E2E › generates real typography portraits for all 4 local WebP samples with zero external requests (6.7s)
+  ✓   5 [chromium] › tests\e2e\phase11DemoSamples.spec.ts:93:3 › NUMORA Phase 11.3 Curated Local Demo Portraits & Sample Picker E2E › covers keyboard navigation, crop, custom-vs-sample replacement, rapid selection, failed fetch recovery, and mobile viewport (5.0s)
+  ✓   6 [chromium] › tests\e2e\phase12b6FocusRegions.spec.ts:3:1 › Phase 12B-6: interactive focus regions create, edit, prioritize, remove, reset, and clear on crop (4.6s)
+  ✓   7 [chromium] › tests\e2e\phase12b8FaceDetection.spec.ts:7:1 › Phase 12B-8: local face detection detects real portrait face, distinguishes no-face & unavailable, coexists with manual focus, invalidates on crop, and makes 0 external requests (5.1s)
+  ✓   8 [chromium] › tests\e2e\phase12b8FaceDetection.spec.ts:80:1 › Phase 12B-8: reports unavailable state distinctly when local model cannot load (1.0s)
+  ✓   9 [chromium] › tests\e2e\phase2WithinGlyph.spec.ts:19:1 › Phase 2 captures source-textured Classic Studio portraits at every quality tier (12.9s)
+  ✓  10 [chromium] › tests\e2e\phase3.spec.ts:7:3 › NUMORA Phase 3 Web Worker Portrait Generation E2E › executes MEDIUM 512px generation inside Web Worker, supports cancellation on ULTRA, and updates diagnostics with 0 external requests (3.5s)
+  ✓  11 [chromium] › tests\e2e\phase4bToneAssignment.spec.ts:19:1 › Phase 4B captures tone-aware Classic Studio at all four tiers (12.9s)
+  ✓  12 [chromium] › tests\e2e\phase4Renderer.spec.ts:12:3 › NUMORA Phase 4 WebGL2 Renderer, Fallback, Recovery & Studio E2E › renders real WebGL2 portrait cleanly with crisp zoom limit, background change, Source/Portrait toggle, and clean disposal (9.8s)
+  ✓  13 [chromium] › tests\e2e\phase4Renderer.spec.ts:148:3 › NUMORA Phase 4 WebGL2 Renderer, Fallback, Recovery & Studio E2E › handles simulated WebGL2 context loss and automatic GPU restoration (4.6s)
+  ✓  14 [chromium] › tests\e2e\phase4Renderer.spec.ts:204:3 › NUMORA Phase 4 WebGL2 Renderer, Fallback, Recovery & Studio E2E › engages honest Canvas2D fallback when WebGL2 is unavailable and draws visible glyphs (4.0s)
+  ✓  15 [chromium] › tests\e2e\phase4Renderer.spec.ts:254:3 › NUMORA Phase 4 WebGL2 Renderer, Fallback, Recovery & Studio E2E › F4-01: preserves original SHADER_COMPILE_FAILED error without masking via Canvas2D on WebGL2-locked canvas (3.5s)
+  ✓  16 [chromium] › tests\e2e\phase4Renderer.spec.ts:299:3 › NUMORA Phase 4 WebGL2 Renderer, Fallback, Recovery & Studio E2E › F4-04: deterministically handles 157-grapheme overflow on LOW tier without failing render and displays UI warning (2.7s)
+  ✓  17 [chromium] › tests\e2e\phase4Renderer.spec.ts:322:3 › NUMORA Phase 4 WebGL2 Renderer, Fallback, Recovery & Studio E2E › F4-02: offloads cold ZWJ emoji and mixed Unicode rasterization off main thread with clean cancellation and replacement (4.6s)
+  ✓  18 [chromium] › tests\e2e\phase5Animation.spec.ts:33:3 › NUMORA Phase 5 Particle Animation & Playback Timeline E2E › renders curved particle assembly with real pixel motion, pause/resume, scrubbing, completion parity, resize, and unload cleanup (17.9s)
+  ✓  19 [chromium] › tests\e2e\phase5Animation.spec.ts:146:3 › NUMORA Phase 5 Particle Animation & Playback Timeline E2E › suspends cleanly on WebGL context loss/restore during active playback and respects prefers-reduced-motion (7.9s)
+  ✓  20 [chromium] › tests\e2e\phase5Animation.spec.ts:198:3 › NUMORA Phase 5 Particle Animation & Playback Timeline E2E › P5-02 & P5-04: locks playback synchronously during regeneration/replacement, prevents GL overlap, and scrubs cleanly via keyboard (9.5s)
+  ✓  21 [chromium] › tests\e2e\phase5Animation.spec.ts:305:3 › NUMORA Phase 5 Particle Animation & Playback Timeline E2E › P5-03: Canvas2D fallback caps live animated fillText draw calls at <= 2,500 on dense > 2,500 target portraits (4.7s)
+  ✓  22 [chromium] › tests\e2e\phase6Performance.spec.ts:7:3 › NUMORA Phase 6 Performance, Context Recovery & Reduced Motion E2E › recovers across idle, active-play, paused, repeated, removed-while-lost, and post-restore WebGL context loss (14.8s)
+  ✓  23 [chromium] › tests\e2e\phase6Performance.spec.ts:146:3 › NUMORA Phase 6 Performance, Context Recovery & Reduced Motion E2E › supports consecutive multi-tier regenerations and reduced-motion accessibility cleanly (4.3s)
+  ✓  24 [chromium] › tests\e2e\phase7Customization.spec.ts:38:3 › NUMORA Phase 7 Customization, Typography, Self-Hosted Fonts & JSON Config E2E › exercises all Phase 7 controls, self-hosted fonts, debounced live update, multi-script, atomic config export/import, and deterministic seed lock (18.9s)
+PHASE_8_4_BENCHMARKS: {
+  "gif": {
+    "filename": "portrait-anim.gif",
+    "mimeType": "image/gif",
+    "byteSize": 656208,
+    "durationMs": 1732.199999999255,
+    "header": "GIF89a",
+    "trailer": 59,
+    "byteIdentical": true,
+    "decodedDims": {
+      "w": 320,
+      "h": 320
+    },
+    "transByteSize": 97145,
+    "bench640Ms": 3286.9000000003725,
+    "bench640Bytes": 1362473
+  },
+  "webm": {
+    "filename": "portrait-video.webm",
+    "mimeType": "video/webm;codecs=vp9",
+    "byteSize": 368172,
+    "durationMs": 874,
+    "validEbml": true,
+    "decoded": {
+      "readyState": 4,
+      "videoWidth": 320,
+      "videoHeight": 320,
+      "duration": 6.5,
+      "nonZeroStart": 0,
+      "nonZeroMid": 13324,
+      "nonZeroEnd": 14508
+    },
+    "fpsDurations": {
+      "15": 6.5,
+      "24": 6.5,
+      "60": 6.5
+    },
+    "mediaRecorderFallback": {
+      "bytes": 75950,
+      "mime": "video/webm;codecs=vp9",
+      "prematureErrorCode": "ENCODING_FAILED",
+      "prematureProgressCount": 3
+    },
+    "bench640Ms": 1638.7999999988824,
+    "bench640Bytes": 1183629,
+    "bench1024Ms": 3446.199999999255,
+    "bench1024Bytes": 2473097
+  },
+  "mp4": {
+    "supported": true,
+    "filename": "portrait-h264.mp4",
+    "mimeType": "video/mp4;codecs=avc1.42E01E",
+    "byteSize": 452925,
+    "validBoxes": true,
+    "decoded": {
+      "readyState": 4,
+      "videoWidth": 320,
+      "videoHeight": 320,
+      "duration": 6.5,
+      "nonZeroStart": 0,
+      "nonZeroMid": 13466,
+      "nonZeroEnd": 14704
+    },
+    "bench640Ms": 1534.5,
+    "bench640Bytes": 1483589,
+    "bench1024Ms": 3275.4000000003725,
+    "bench1024Bytes": 3007773
+  },
+  "cancellation": {
+    "cancelTriggered": true,
+    "cancelErrCode": "CANCELLED",
+    "recoveryByteSize": 163259
+  }
+}
+  ✓  25 [chromium] › tests\e2e\phase8AnimationExport.spec.ts:34:3 › NUMORA Phase 8.4 Animation Export Engine (GIF, WebM, MP4) E2E › exports real WebGL2 particle-assembly animations as GIF, WebM, and MP4 in Chromium with verified headers, playback, cancellation, and benchmarks (31.7s)
+  ✓  26 [chromium] › tests\e2e\phase8ExportFoundation.spec.ts:34:3 › NUMORA Phase 8.1 Export Architecture & Capability Foundation E2E › probes real Chromium capabilities, renders isolated WebGL2 top-to-bottom RGBA frames, downloads cleanly, and preserves preview canvas state (2.8s)
+  ✓  27 [chromium] › tests\e2e\phase8ExportFoundation.spec.ts:277:3 › NUMORA Phase 8.1 Export Architecture & Capability Foundation E2E › P8.1-F01 & P8.1-F02: evaluates Stage 6 finishing sweep across WebGL2 & Canvas2D exports and fixes single-canvas probe (2.6s)
+  ✓  28 [chromium] › tests\e2e\phase8ExportWorkflow.spec.ts:7:3 › NUMORA Phase 8.5 Complete Export UI Workflow E2E › exercises preview, all available formats, downloads, 64MP guard, cancellation, error recovery, and responsive layouts (44.3s)
+[Phase 8.2 Raster Export Metrics] 1024x1024 JPEG: 178ms (20350B) | 2048x2048 PNG: 275ms (220232B) | 4096x4096 PNG: 568ms (706777B)
+  ✓  29 [chromium] › tests\e2e\phase8RasterExport.spec.ts:34:3 › NUMORA Phase 8.2 PNG & JPEG Export Pipeline E2E › encodes real WebGL2 portraits into lossless transparent/solid PNG and composited quality-controlled JPEG Blobs in Chromium (4.3s)
+[Phase 8.3 SVG Benchmarks] 64g=7600B | 6084g=216ms (732385B) | 15129g=444ms (1899461B) | 55225g=1762ms (6783807B)
+  ✓  30 [chromium] › tests\e2e\phase8SvgExport.spec.ts:34:3 › NUMORA Phase 8.3 SVG Vector Export Pipeline E2E › exports deterministic vector SVG portraits in Chromium, passes XML DOMParser, preserves composition & preview, and downloads locally (4.9s)
+  ✓  31 [chromium] › tests\e2e\phase9AnimationStyles.spec.ts:78:3 › NUMORA Phase 9 Advanced Animation Styles E2E › switches all 6 styles without regeneration, produces distinct mid-flight visuals, identical completed output, live playback switching, and style-aware animated export (15.5s)
+  ✓  32 [chromium] › tests\e2e\reducedMotionDynamic.spec.ts:5:1 › dynamic prefers-reduced-motion reacts without losing complete portrait (5.1s)
+  ✓  33 [chromium] › tests\e2e\remediation.spec.ts:7:3 › Phase 2 Remediation Regression Tests (F-01, F-02, F-03, F-05) › F-03: Export and Crop dialogs retain focus on child updates, trap Tab/Shift+Tab, isolate background, and restore focus (2.4s)
+  ✓  34 [chromium] › tests\e2e\remediation.spec.ts:96:3 › Phase 2 Remediation Regression Tests (F-01, F-02, F-03, F-05) › F-05: CropEditor keyboard Arrow move and Shift+Arrow resize work safely without page scroll on landscape & portrait images (2.1s)
+  ✓  35 [chromium] › tests\e2e\remediation.spec.ts:165:3 › Phase 2 Remediation Regression Tests (F-01, F-02, F-03, F-05) › F-02-R1: removing an image during pending decode clears validation state immediately and allows new uploads (708ms)
+  ✓  36 [chromium] › tests\e2e\smoke.spec.ts:3:1 › renders the NUMORA dark foundation shell (404ms)
+  ✓  37 [chromium] › tests\e2e\studio.spec.ts:25:3 › NUMORA Phase 2 Studio UI & Responsive Flows › 1–14: complete local-first studio workflow with zero external network requests (7.0s)
+  ✓  38 [chromium] › tests\e2e\studio.spec.ts:155:3 › NUMORA Phase 2 Studio UI & Responsive Flows › 15: responsive layouts across desktop, laptop, tablet, and mobile have zero horizontal overflow (1.7s)
+  ✓  39 [chromium] › tests\e2e\workerShutdown.spec.ts:5:1 › real Chromium worker: cancellation closes transferred ImageBitmap once (1.1s)
+  ✓  40 [chromium] › tests\e2e\workerShutdown.spec.ts:42:1 › real Chromium worker: Remove Image during analysis cancels and closes without stale completion (1.2s)
+
+
+  1) [chromium] › tests\e2e\phase0FidelityBaseline.spec.ts:534:1 › Deterministic portrait fidelity baseline across 16 tier/sample cases + neutral control 
+
+    Error: Phase 0 fidelity baseline drift detected (25 mismatch(es)):
+    snapshot.cases[0].config: key mismatch; expected [alignToEdges, animationDurationMs, backgroundColor, backgroundFillBias, characterSource, characterSourceMode, colorVibrance, fontFamily, fontWeight, generationId, maxGlyphSize, minGlyphSize, preserveWordSpaces, qualityTier, seed, shadowInkFloor, spacingFactor, subjectFocusBias], received [alignToEdges, animationDurationMs, backgroundColor, backgroundFillBias, backgroundResidualStrength, characterSource, characterSourceMode, colorVibrance, exposureEV, fontFamily, fontWeight, generationId, maxGlyphSize, minGlyphSize, preserveWordSpaces, qualityTier, seed, shadowInkFloor, spacingFactor, subjectFocusBias]
+    snapshot.cases[0].configSha256: expected d1c8b8d0b3805a1b9805588994e3de6254acf2a07764a690b018c42a777ee11b, received e6555550a473f2b5e26a02f5c0eedb58e9a6249f135b0c8e8f21b582bfc65875
+    snapshot.cases[0].diagnostics.colourAlpha.alphaMedian: expected 0.028040953911840916, received 0.26047688722610474 (delta 0.23243593331426382, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.alphaMin: expected 0.000009712864084576722, received 0.001033822656609118 (delta 0.0010241097925245413, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.alphaP05: expected 0.00010093671698996332, received 0.01171574741601944 (delta 0.011614810699029476, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.alphaP95: expected 0.6144070029258728, received 0.9477688789367669 (delta 0.33336187601089406, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.alphaP99: expected 0.8289348721504209, received 0.9942823100090027 (delta 0.16534743785858175, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.channelBiasB: expected 0.0000013942714635269054, received -0.001837522124300687 (delta -0.0018389163957642138, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.channelBiasG: expected 0.0000012829190544322133, received -0.0006847196236524726 (delta -0.0006860025427069048, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.channelBiasR: expected 0.0000012271749710493412, received 0.0029316551147376365 (delta 0.0029304279397665872, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.emittedMeanLinearB: expected 0.06155275669145643, received 0.06193684768748674 (delta 0.00038409099603031044, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.emittedMeanLinearG: expected 0.07101258331495787, received 0.07461845271315673 (delta 0.0036058693981988604, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.emittedMeanLinearR: expected 0.10212590930368305, received 0.11439896316632914 (delta 0.012273053862646086, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.highlightTargetCount: expected 26, received 35 (delta 9, tolerance 0.000026)
+    snapshot.cases[0].diagnostics.colourAlpha.inkAreaWeightTotal: expected 0.12862716062742158, received 0.15911317145848763 (delta 0.030486010831066057, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.meanOutputLinearLuminance: expected 0.07694427693794406, received 0.08216017735264786 (delta 0.005215900414703795, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.meanTargetAlpha: expected 0.10410432624147242, received 0.3228280963905214 (delta 0.21872377014904898, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.midtoneTargetCount: expected 1044, received 1624 (delta 580, tolerance 0.001044)
+    snapshot.cases[0].diagnostics.colourAlpha.outputToSampledSourceLuminanceRatio: expected 1.0000166240924102, received 1.0000108241588193 (delta -0.0000057999335909553196, tolerance 0.0000010000166240924101)
+    snapshot.cases[0].diagnostics.colourAlpha.outputToSourceLuminanceRatio: expected 0.9773654600373232, received 1.0436191323206727 (delta 0.06625367228334955, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.pearsonAlphaVsSampledSourceLuminance: expected 0.9752455836179128, received 0.870440188917766 (delta -0.10480539470014683, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.sampledSourceInkWeightedLinearLuminance: expected 0.07694299783043781, received 0.08215928804746556 (delta 0.005216290217027741, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.sampledSourceMeanLinearB: expected 0.0615513624199929, received 0.06377436981178743 (delta 0.0022230073917945264, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.sampledSourceMeanLinearG: expected 0.07101130039590343, received 0.07530317233680921 (delta 0.004291871940905773, tolerance 0.000001)
+    snapshot.cases[0].diagnostics.colourAlpha.sampledSourceMeanLinearR: expected 0.10212468212871201, received 0.1114673080515915 (delta 0.009342625922879488, tolerance 0.000001)
+
+    expect(received).toEqual(expected) // deep equality
+
+    - Expected  -  1
+    + Received  + 27
+
+    - Array []
+    + Array [
+    +   "snapshot.cases[0].config: key mismatch; expected [alignToEdges, animationDurationMs, backgroundColor, backgroundFillBias, characterSource, characterSourceMode, colorVibrance, fontFamily, fontWeight, generationId, maxGlyphSize, minGlyphSize, preserveWordSpaces, qualityTier, seed, shadowInkFloor, spacingFactor, subjectFocusBias], received [alignToEdges, animationDurationMs, backgroundColor, backgroundFillBias, backgroundResidualStrength, characterSource, characterSourceMode, colorVibrance, exposureEV, fontFamily, fontWeight, generationId, maxGlyphSize, minGlyphSize, preserveWordSpaces, qualityTier, seed, shadowInkFloor, spacingFactor, subjectFocusBias]",
+    +   "snapshot.cases[0].configSha256: expected d1c8b8d0b3805a1b9805588994e3de6254acf2a07764a690b018c42a777ee11b, received e6555550a473f2b5e26a02f5c0eedb58e9a6249f135b0c8e8f21b582bfc65875",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.alphaMedian: expected 0.028040953911840916, received 0.26047688722610474 (delta 0.23243593331426382, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.alphaMin: expected 0.000009712864084576722, received 0.001033822656609118 (delta 0.0010241097925245413, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.alphaP05: expected 0.00010093671698996332, received 0.01171574741601944 (delta 0.011614810699029476, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.alphaP95: expected 0.6144070029258728, received 0.9477688789367669 (delta 0.33336187601089406, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.alphaP99: expected 0.8289348721504209, received 0.9942823100090027 (delta 0.16534743785858175, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.channelBiasB: expected 0.0000013942714635269054, received -0.001837522124300687 (delta -0.0018389163957642138, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.channelBiasG: expected 0.0000012829190544322133, received -0.0006847196236524726 (delta -0.0006860025427069048, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.channelBiasR: expected 0.0000012271749710493412, received 0.0029316551147376365 (delta 0.0029304279397665872, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.emittedMeanLinearB: expected 0.06155275669145643, received 0.06193684768748674 (delta 0.00038409099603031044, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.emittedMeanLinearG: expected 0.07101258331495787, received 0.07461845271315673 (delta 0.0036058693981988604, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.emittedMeanLinearR: expected 0.10212590930368305, received 0.11439896316632914 (delta 0.012273053862646086, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.highlightTargetCount: expected 26, received 35 (delta 9, tolerance 0.000026)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.inkAreaWeightTotal: expected 0.12862716062742158, received 0.15911317145848763 (delta 0.030486010831066057, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.meanOutputLinearLuminance: expected 0.07694427693794406, received 0.08216017735264786 (delta 0.005215900414703795, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.meanTargetAlpha: expected 0.10410432624147242, received 0.3228280963905214 (delta 0.21872377014904898, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.midtoneTargetCount: expected 1044, received 1624 (delta 580, tolerance 0.001044)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.outputToSampledSourceLuminanceRatio: expected 1.0000166240924102, received 1.0000108241588193 (delta -0.0000057999335909553196, tolerance 0.0000010000166240924101)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.outputToSourceLuminanceRatio: expected 0.9773654600373232, received 1.0436191323206727 (delta 0.06625367228334955, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.pearsonAlphaVsSampledSourceLuminance: expected 0.9752455836179128, received 0.870440188917766 (delta -0.10480539470014683, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.sampledSourceInkWeightedLinearLuminance: expected 0.07694299783043781, received 0.08215928804746556 (delta 0.005216290217027741, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.sampledSourceMeanLinearB: expected 0.0615513624199929, received 0.06377436981178743 (delta 0.0022230073917945264, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.sampledSourceMeanLinearG: expected 0.07101130039590343, received 0.07530317233680921 (delta 0.004291871940905773, tolerance 0.000001)",
+    +   "snapshot.cases[0].diagnostics.colourAlpha.sampledSourceMeanLinearR: expected 0.10212468212871201, received 0.1114673080515915 (delta 0.009342625922879488, tolerance 0.000001)",
+    + ]
+
+      910 |       mismatches,
+      911 |       `Phase 0 fidelity baseline drift detected (${mismatches.length} mismatch(es)):\n${mismatches.join('\n')}`,
+    > 912 |     ).toEqual([]);
+          |       ^
+      913 |   }
+      914 |
+      915 |   // Timing output is intentionally excluded from the snapshot; report uses measured run values.
+        at C:\TOOLS\NUMORA\tests\e2e\phase0FidelityBaseline.spec.ts:912:7
+
+    Error Context: test-results\phase0FidelityBaseline-Det-f56d6-ample-cases-neutral-control-chromium\error-context.md
+
+  1 failed
+    [chromium] › tests\e2e\phase0FidelityBaseline.spec.ts:534:1 › Deterministic portrait fidelity baseline across 16 tier/sample cases + neutral control 
+  39 passed (5.7m)
