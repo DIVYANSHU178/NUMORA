@@ -188,4 +188,88 @@ test.describe('NUMORA Phase 11.3 Curated Local Demo Portraits & Sample Picker E2
     expect(externalRequests).toEqual([]);
     expect(pageErrors).toEqual([]);
   });
+
+  test('M7A: shows Source Preview CTA without auto-generation, preserves active portrait on same-sample re-click, switches cleanly, and supports keyboard CTA', async ({
+    page,
+  }) => {
+    const sampleRequests: string[] = [];
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+
+    page.on('request', (req) => {
+      const url = req.url();
+      if (url.includes('/samples/') && url.endsWith('.webp')) {
+        sampleRequests.push(url);
+      }
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await page.getByLabel('Toolbar quality tier').selectOption('LOW');
+
+    // 1. Selecting a sample enters Source Preview with explicit CTA and does NOT auto-generate
+    const classicBtn = page.locator('main').getByTestId('sample-portrait-classic-studio');
+    await classicBtn.click();
+    await expect(page.getByText('Source Preview')).toBeVisible();
+    await expect(page.getByTestId('source-preview-ready-bar')).toBeVisible();
+    const startCta = page.getByTestId('source-preview-generate-cta');
+    await expect(startCta).toBeVisible();
+    await expect(startCta).toBeEnabled();
+    await expect(startCta).toHaveText('Start Generation');
+    await expect(page.getByTestId('portrait-webgl-canvas')).toHaveCount(0);
+
+    // 2. Keyboard activation (focus -> Enter) starts generation via the exact same requestGeneration flow
+    await startCta.focus();
+    await expect(startCta).toBeFocused();
+    await page.keyboard.press('Enter');
+    const classicGenId = await waitForPortraitActive(page);
+    await expect(page.getByTestId('source-preview-ready-bar')).toHaveCount(0);
+
+    // 3. Re-clicking the already active sample is a safe no-op: zero sample fetches, active portrait & genId preserved
+    const requestsBeforeReclick = sampleRequests.length;
+    await page.getByTestId('sample-portrait-classic-studio').first().click();
+    await page.waitForTimeout(350);
+    expect(sampleRequests.length).toBe(requestsBeforeReclick);
+    await expect(page.getByTestId('portrait-webgl-canvas')).toHaveAttribute(
+      'data-rendered-generation-id',
+      classicGenId,
+    );
+    await expect(page.getByTestId('portrait-webgl-canvas')).toHaveAttribute(
+      'data-pipeline-status',
+      'ACTIVE',
+    );
+    await expect(page.getByTestId('source-preview-ready-bar')).toHaveCount(0);
+
+    // 4. Switching to a different sample clears portrait back to Source Preview with Start Generation CTA
+    await page.getByTestId('sample-portrait-dramatic-lighting').first().click();
+    await expect(page.getByText('Source Preview')).toBeVisible();
+    await expect(page.getByTestId('source-preview-ready-bar')).toBeVisible();
+    await expect(page.getByTestId('portrait-webgl-canvas')).toHaveCount(0);
+    await page.getByTestId('source-preview-generate-cta').click();
+    const dramaticGenId = await waitForPortraitActive(page, classicGenId);
+    expect(dramaticGenId).not.toBe(classicGenId);
+
+    // 5. Clicking same sample during active generation does NOT interrupt or wipe it
+    await page.getByLabel('Toolbar quality tier').selectOption('HIGH');
+    await page.getByRole('button', { name: 'Generate Portrait' }).click();
+    const requestsBeforeDuringGen = sampleRequests.length;
+    await page.getByTestId('sample-portrait-dramatic-lighting').first().click();
+    const highGenId = await waitForPortraitActive(page, dramaticGenId);
+    expect(highGenId).not.toBe(dramaticGenId);
+    expect(sampleRequests.length).toBe(requestsBeforeDuringGen);
+
+    // 6. Selecting a DIFFERENT sample during active generation cancels/switches to new Source Preview
+    await page.getByRole('button', { name: 'Generate Portrait' }).click();
+    await page.getByTestId('sample-portrait-artistic-colour').first().click();
+    await expect(page.getByText('Source Preview')).toBeVisible();
+    await expect(page.getByText('artistic-colour.webp')).toBeVisible();
+    await expect(page.getByTestId('source-preview-ready-bar')).toBeVisible();
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
 });

@@ -4,6 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../../src/app/App';
+import { ImagePreview } from '../../src/components/canvas/ImagePreview';
 import { ImageSourcePanel } from '../../src/components/upload/ImageSourcePanel';
 import { StudioContext } from '../../src/hooks/useStudioContext';
 import { CURATED_DEMO_PORTRAITS } from '../../src/state/samplePortraits';
@@ -256,5 +257,194 @@ describe('Phase 11.3 curated demo portraits & sample picker', () => {
     });
     await pUnmount;
     expect(unmountRevoke).toHaveBeenCalledWith('blob:numora-sample-unmount');
+  });
+
+  it('M7A-01: treats same-sample re-selection as a no-op, supports retry after failure, handles A -> B -> A races, and clears pending state on cancel/file/dispose', async () => {
+    const [sampleA, sampleB] = CURATED_DEMO_PORTRAITS;
+    expect(sampleA).toBeDefined();
+    expect(sampleB).toBeDefined();
+
+    // 1. Committed same-sample re-selection triggers zero fetch, zero decode, and zero dispatch
+    const fetchSpy = vi.fn(
+      async (sample: (typeof CURATED_DEMO_PORTRAITS)[number]) =>
+        new File(['webp'], sample.fileName, { type: 'image/webp' }),
+    );
+    const decodeSpy = vi.fn(async (_file: File): Promise<LocalDecodeOutcome> => ({
+      ok: true,
+      image: makeSampleDecodedImage(sampleA!.fileName, sampleA!.id),
+    }));
+    const coord = createUploadCoordinator({ fetchSampleFile: fetchSpy, decodeImage: decodeSpy });
+    const harness = createHarness();
+
+    await coord.processSample(sampleA!, harness.dispatch, { currentSampleId: null });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+    expect(coord.getPendingSampleId()).toBeNull();
+    expect(coord.hasPendingRequest()).toBe(false);
+
+    const dispatchedBefore = harness.dispatched.length;
+    await coord.processSample(sampleA!, harness.dispatch, { currentSampleId: sampleA!.id });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(decodeSpy).toHaveBeenCalledTimes(1);
+    expect(harness.dispatched).toHaveLength(dispatchedBefore);
+
+    // 2. Duplicate in-flight click on the same sample does not abort or duplicate fetch
+    const inFlightFetch = createDeferred<File>();
+    const inFlightDecode = createDeferred<LocalDecodeOutcome>();
+    const inFlightSignals: AbortSignal[] = [];
+    const inFlightSpy = vi.fn(
+      (_s: (typeof CURATED_DEMO_PORTRAITS)[number], signal: AbortSignal) => {
+        inFlightSignals.push(signal);
+        return inFlightFetch.promise;
+      },
+    );
+    const inFlightCoord = createUploadCoordinator({
+      fetchSampleFile: inFlightSpy,
+      decodeImage: () => inFlightDecode.promise,
+    });
+    const inFlightHarness = createHarness();
+    const firstP = inFlightCoord.processSample(sampleA!, inFlightHarness.dispatch, {
+      currentSampleId: null,
+    });
+    expect(inFlightCoord.getPendingSampleId()).toBe(sampleA!.id);
+    expect(inFlightCoord.hasPendingRequest()).toBe(true);
+    const secondP = inFlightCoord.processSample(sampleA!, inFlightHarness.dispatch, {
+      currentSampleId: null,
+    });
+    expect(inFlightSpy).toHaveBeenCalledTimes(1);
+    expect(inFlightSignals[0]?.aborted).toBe(false);
+
+    inFlightFetch.resolve(new File(['webpA'], sampleA!.fileName, { type: 'image/webp' }));
+    inFlightDecode.resolve({
+      ok: true,
+      image: makeSampleDecodedImage(sampleA!.fileName, sampleA!.id),
+    });
+    await Promise.all([firstP, secondP]);
+    expect(inFlightCoord.getPendingSampleId()).toBeNull();
+    expect(inFlightCoord.hasPendingRequest()).toBe(false);
+
+    // 3. Failed fetch clears pendingSampleId so immediate retry succeeds
+    let shouldFail = true;
+    const retrySpy = vi.fn(async (sample: (typeof CURATED_DEMO_PORTRAITS)[number]) => {
+      if (shouldFail) {
+        throw new Error('HTTP 500');
+      }
+      return new File(['ok'], sample.fileName, { type: 'image/webp' });
+    });
+    const retryCoord = createUploadCoordinator({
+      fetchSampleFile: retrySpy,
+      decodeImage: async () => ({
+        ok: true,
+        image: makeSampleDecodedImage(sampleA!.fileName, sampleA!.id),
+      }),
+    });
+    const retryHarness = createHarness();
+    await retryCoord.processSample(sampleA!, retryHarness.dispatch);
+    expect(retryCoord.getPendingSampleId()).toBeNull();
+    expect(retryCoord.hasPendingRequest()).toBe(false);
+    expect(retryHarness.getState().image).toBeNull();
+    shouldFail = false;
+    await retryCoord.processSample(sampleA!, retryHarness.dispatch);
+    expect(retrySpy).toHaveBeenCalledTimes(2);
+    expect(retryHarness.getState().image?.sampleId).toBe(sampleA!.id);
+
+    // 4. Rapid A (committed) -> B (in flight) -> A cancels B and settles cleanly on A
+    const fB = createDeferred<File>();
+    const fA = createDeferred<File>();
+    const raceSignals: { id: string; signal: AbortSignal }[] = [];
+    const raceCoord = createUploadCoordinator({
+      fetchSampleFile: (sample, signal) => {
+        raceSignals.push({ id: sample.id, signal });
+        return sample.id === sampleB!.id ? fB.promise : fA.promise;
+      },
+      decodeImage: async (file) => ({
+        ok: true,
+        image: makeSampleDecodedImage(
+          file.name,
+          file.name === sampleA!.fileName ? sampleA!.id : sampleB!.id,
+        ),
+      }),
+    });
+    const raceHarness = createHarness();
+    raceHarness.dispatch({
+      type: 'SET_IMAGE_SOURCE',
+      image: makeSampleDecodedImage(sampleA!.fileName, sampleA!.id),
+      sampleId: sampleA!.id,
+    });
+    const pB = raceCoord.processSample(sampleB!, raceHarness.dispatch, {
+      currentSampleId: sampleA!.id,
+    });
+    const pA = raceCoord.processSample(sampleA!, raceHarness.dispatch, {
+      currentSampleId: sampleA!.id,
+    });
+    expect(raceSignals[0]?.id).toBe(sampleB!.id);
+    expect(raceSignals[0]?.signal.aborted).toBe(true);
+    expect(raceSignals[1]?.id).toBe(sampleA!.id);
+    fA.resolve(new File(['a'], sampleA!.fileName, { type: 'image/webp' }));
+    fB.reject(new DOMException('Aborted', 'AbortError'));
+    await Promise.all([pB, pA]);
+    expect(raceHarness.getState().image?.sampleId).toBe(sampleA!.id);
+    expect(raceCoord.getPendingSampleId()).toBeNull();
+
+    // 5. invalidatePending, processFile, and dispose clear pendingSampleId / pendingRequest
+    const cancelFetch = createDeferred<File>();
+    const cancelCoord = createUploadCoordinator({
+      fetchSampleFile: () => cancelFetch.promise,
+      decodeImage: async () => ({
+        ok: true,
+        image: makeSampleDecodedImage('custom.png', 'custom'),
+      }),
+    });
+    const cancelHarness = createHarness();
+    const pCancel = cancelCoord.processSample(sampleA!, cancelHarness.dispatch);
+    expect(cancelCoord.getPendingSampleId()).toBe(sampleA!.id);
+    cancelCoord.invalidatePending();
+    expect(cancelCoord.getPendingSampleId()).toBeNull();
+    expect(cancelCoord.hasPendingRequest()).toBe(false);
+    cancelFetch.reject(new DOMException('Aborted', 'AbortError'));
+    await pCancel;
+
+    const pFile = cancelCoord.processFile(
+      new File(['c'], 'custom.png', { type: 'image/png' }),
+      cancelHarness.dispatch,
+    );
+    await pFile;
+    expect(cancelCoord.hasPendingRequest()).toBe(false);
+    expect(cancelCoord.getPendingSampleId()).toBeNull();
+
+    const dispFetch = createDeferred<File>();
+    const dispCoord = createUploadCoordinator({ fetchSampleFile: () => dispFetch.promise });
+    const pDisp = dispCoord.processSample(sampleB!, cancelHarness.dispatch);
+    expect(dispCoord.getPendingSampleId()).toBe(sampleB!.id);
+    dispCoord.dispose();
+    expect(dispCoord.getPendingSampleId()).toBeNull();
+    expect(dispCoord.hasPendingRequest()).toBe(false);
+    dispFetch.reject(new DOMException('Aborted', 'AbortError'));
+    await pDisp;
+  });
+
+  it('M7A-02: renders Source Preview guidance CTA without auto-generation and keeps status outside button', () => {
+    const sampleA = CURATED_DEMO_PORTRAITS[0]!;
+    const readyState = studioReducer(createInitialStudioState(), {
+      type: 'SET_IMAGE_SOURCE',
+      image: makeSampleDecodedImage(sampleA.fileName, sampleA.id),
+      sampleId: sampleA.id,
+    });
+    expect(readyState.generation.status).toBe('IDLE');
+    expect(readyState.generation.composition).toBeNull();
+
+    const html = renderToStaticMarkup(
+      createElement(
+        StudioContext.Provider,
+        { value: { state: readyState, dispatch: () => {} } },
+        createElement(ImagePreview),
+      ),
+    );
+    expect(html).toContain('data-testid="source-preview-ready-bar"');
+    expect(html).toContain('data-testid="source-preview-generate-cta"');
+    expect(html).toContain('Source image ready');
+    expect(html).toContain('Start Generation');
+    expect(html).toContain('aria-label="Start portrait generation from Source Preview"');
+    expect(html).toContain('role="status"');
   });
 });

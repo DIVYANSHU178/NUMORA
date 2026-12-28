@@ -22,11 +22,20 @@ export function useImageUpload() {
 
   const selectSample = useCallback(
     async (sample: CuratedDemoPortrait) => {
+      const currentSampleId = state.image?.sampleId ?? null;
+      // Same-sample no-op: preserve active portrait, animation, and crop without re-fetching.
+      // Still allow re-selecting the active sample if a different sample/file load is currently in flight so it gets cancelled.
+      if (
+        coordinator.getPendingSampleId() === sample.id ||
+        (!coordinator.hasPendingRequest() && currentSampleId === sample.id)
+      ) {
+        return;
+      }
       setActiveSampleRequestId(sample.id);
       generationCoordinator?.invalidatePending(dispatch);
-      await coordinator.processSample(sample, dispatch);
+      await coordinator.processSample(sample, dispatch, { currentSampleId });
     },
-    [coordinator, generationCoordinator, dispatch],
+    [coordinator, generationCoordinator, dispatch, state.image?.sampleId],
   );
 
   const handleFileInputChange = useCallback(

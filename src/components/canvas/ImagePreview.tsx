@@ -2,9 +2,11 @@ import { useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import { usePortraitRenderer } from '../../hooks/usePortraitRenderer';
 import { useStudioContext } from '../../hooks/useStudioContext';
 import { useStudioSettings } from '../../hooks/useStudioSettings';
+import { validateCharacterSource } from '../../state/studioConfig';
 import { QUALITY_TIER_PROFILES, type QualityTier } from '../../types/contracts';
 import { getCroppedPixelDimensions } from '../../utils/cropMath';
 import { formatAspectRatioLabel } from '../../utils/imageValidation';
+import { Button } from '../ui/Button';
 import { CroppedImageSurface } from '../upload/CroppedImageSurface';
 import { CanvasControls } from './CanvasControls';
 
@@ -26,8 +28,15 @@ function inferTierFromRequestedCount(
 
 export function ImagePreview() {
   const { animationController } = useStudioContext();
-  const { state, setZoom, panViewport, resetViewportFit, openCropEditor, setRendererState } =
-    useStudioSettings();
+  const {
+    state,
+    setZoom,
+    panViewport,
+    resetViewportFit,
+    openCropEditor,
+    requestGeneration,
+    setRendererState,
+  } = useStudioSettings();
   const image = state.image;
   const composition = state.generation.composition;
   const [isDragging, setIsDragging] = useState(false);
@@ -125,12 +134,19 @@ export function ImagePreview() {
     !isBuildingAtlas &&
     (metrics.pipelineStatus === 'ACTIVE' || metrics.pipelineStatus === 'CONTEXT_LOST');
 
+  const sourceValidation = validateCharacterSource(
+    state.config.characterSource,
+    state.config.preserveWordSpaces,
+  );
+  const isAnalyzing = state.generation.status === 'ANALYZING';
+  const canStartGeneration = Boolean(image) && sourceValidation.valid && !isAnalyzing;
+
   const renderBottomStatus = () => {
-    if (state.generation.status === 'ANALYZING') {
+    if (isAnalyzing) {
       return `Analyzing portrait in Web Worker (${state.generation.progressPercent}%)…`;
     }
     if (!composition) {
-      return 'Local source staged · Click Generate Portrait to run Phase 3 placement engine';
+      return 'Source image ready · Click Start Generation or Generate Portrait to begin';
     }
     if (renderError) {
       return `Renderer error (${renderErrorCode ?? 'ERROR'}): ${renderError}`;
@@ -322,6 +338,41 @@ export function ImagePreview() {
           </div>
         )}
       </div>
+
+      {/* Source Preview explicit generation guidance bar (no auto-generation) */}
+      {!composition ? (
+        <div
+          data-testid="source-preview-ready-bar"
+          className="z-10 mb-2 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[#7C6AF6]/40 bg-[#12151C]/95 px-3.5 py-2.5"
+        >
+          <div role="status" aria-live="polite" className="min-w-0">
+            <p className="text-xs font-medium text-[#F1F2F4]">
+              {isAnalyzing
+                ? `Generating portrait… (${state.generation.progressPercent}%)`
+                : 'Source image ready'}
+            </p>
+            <p className="text-[11px] text-[#A0A5B0]">
+              {isAnalyzing
+                ? 'Computing collision-free glyph layout locally inside Web Worker.'
+                : !sourceValidation.valid
+                  ? 'Enter a valid character sequence to enable portrait generation.'
+                  : 'Generation has not started yet. Start whenever your crop and settings look good.'}
+            </p>
+          </div>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={!canStartGeneration}
+            aria-label="Start portrait generation from Source Preview"
+            data-testid="source-preview-generate-cta"
+            onClick={requestGeneration}
+          >
+            {isAnalyzing
+              ? `Generating… (${state.generation.progressPercent}%)`
+              : 'Start Generation'}
+          </Button>
+        </div>
+      ) : null}
 
       {/* Bottom status + viewport toolbar */}
       <div className="z-10 flex flex-wrap items-center justify-between gap-2">

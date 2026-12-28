@@ -17,14 +17,25 @@ export interface UploadCoordinatorDeps {
   readonly fetchSampleFile?: (sample: CuratedDemoPortrait, signal: AbortSignal) => Promise<File>;
 }
 
+export interface ProcessSampleOptions {
+  /** Authoritative currently committed sample ID, used to make same-sample re-selection a no-op. */
+  readonly currentSampleId?: string | null | undefined;
+}
+
 export interface UploadCoordinator {
   activate(): void;
   dispose(): void;
   invalidatePending(): void;
   isDisposed(): boolean;
   getLatestRequestId(): number;
+  getPendingSampleId(): string | null;
+  hasPendingRequest(): boolean;
   processFile(file: File, dispatch: Dispatch<StudioAction>): Promise<void>;
-  processSample(sample: CuratedDemoPortrait, dispatch: Dispatch<StudioAction>): Promise<void>;
+  processSample(
+    sample: CuratedDemoPortrait,
+    dispatch: Dispatch<StudioAction>,
+    options?: ProcessSampleOptions,
+  ): Promise<void>;
 }
 
 async function defaultFetchSampleFile(
@@ -58,8 +69,12 @@ export function createUploadCoordinator(deps: UploadCoordinatorDeps = {}): Uploa
   let latestRequestId = 0;
   let disposed = false;
   let activeFetchAbort: AbortController | null = null;
+  let pendingSampleId: string | null = null;
+  let pendingRequestActive = false;
 
   const abortPendingFetch = () => {
+    pendingSampleId = null;
+    pendingRequestActive = false;
     if (activeFetchAbort) {
       activeFetchAbort.abort();
       activeFetchAbort = null;
@@ -128,22 +143,52 @@ export function createUploadCoordinator(deps: UploadCoordinatorDeps = {}): Uploa
       return latestRequestId;
     },
 
+    getPendingSampleId() {
+      return pendingSampleId;
+    },
+
+    hasPendingRequest() {
+      return pendingRequestActive;
+    },
+
     async processFile(file: File, dispatch: Dispatch<StudioAction>) {
       latestRequestId += 1;
       const requestId = latestRequestId;
       abortPendingFetch();
+      pendingRequestActive = true;
 
       if (!disposed) {
         dispatch({ type: 'SET_VALIDATING_UPLOAD', isValidating: true });
       }
 
-      await commitDecodedFile(file, requestId, dispatch);
+      try {
+        await commitDecodedFile(file, requestId, dispatch);
+      } finally {
+        if (requestId === latestRequestId) {
+          pendingRequestActive = false;
+        }
+      }
     },
 
-    async processSample(sample: CuratedDemoPortrait, dispatch: Dispatch<StudioAction>) {
+    async processSample(
+      sample: CuratedDemoPortrait,
+      dispatch: Dispatch<StudioAction>,
+      options?: ProcessSampleOptions,
+    ) {
+      // Authoritative no-op when this exact sample is already in flight, or already active with no competing request.
+      if (
+        !disposed &&
+        (pendingSampleId === sample.id ||
+          (!pendingRequestActive && options?.currentSampleId === sample.id))
+      ) {
+        return;
+      }
+
       latestRequestId += 1;
       const requestId = latestRequestId;
       abortPendingFetch();
+      pendingSampleId = sample.id;
+      pendingRequestActive = true;
 
       const fetchAbort = new AbortController();
       activeFetchAbort = fetchAbort;
@@ -158,6 +203,10 @@ export function createUploadCoordinator(deps: UploadCoordinatorDeps = {}): Uploa
       } catch (err) {
         if (activeFetchAbort === fetchAbort) {
           activeFetchAbort = null;
+        }
+        if (requestId === latestRequestId) {
+          pendingSampleId = null;
+          pendingRequestActive = false;
         }
         const isAbort =
           fetchAbort.signal.aborted || (err instanceof DOMException && err.name === 'AbortError');
@@ -178,7 +227,14 @@ export function createUploadCoordinator(deps: UploadCoordinatorDeps = {}): Uploa
         return;
       }
 
-      await commitDecodedFile(file, requestId, dispatch, sample.id);
+      try {
+        await commitDecodedFile(file, requestId, dispatch, sample.id);
+      } finally {
+        if (requestId === latestRequestId) {
+          pendingSampleId = null;
+          pendingRequestActive = false;
+        }
+      }
     },
   };
 }
