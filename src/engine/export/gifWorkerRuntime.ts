@@ -1,4 +1,10 @@
-import { GIFEncoder, applyPalette, quantize, type GifEncoderInstance } from 'gifenc';
+import { GIFEncoder, quantize, type GifEncoderInstance, type GifPalette } from 'gifenc';
+import {
+  applyPaletteFastExact,
+  areRgbaFramesEqual,
+  computeInitialGifStreamCapacity,
+  createGifPaletteLutCache,
+} from './gifPaletteMap';
 import { compositeRgbaOverSolidBackground } from './rasterEncoder';
 
 export const GIF89A_HEADER = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] as const;
@@ -26,6 +32,12 @@ export type GifWorkerRequest =
       readonly delayMs: number;
       readonly stage: string;
       readonly rgbaBuffer: ArrayBuffer;
+      /**
+       * M7C-5A (H1): Explicit caller-provided invariant that every pixel has alpha === 255
+       * (e.g., WebGL2 solid-background clear with premultiplied alpha blending).
+       * Never inferred implicitly; ignored whenever `transparentBackground` is true.
+       */
+      readonly guaranteedOpaque?: boolean | undefined;
     }
   | {
       readonly type: 'FINISH';
@@ -170,6 +182,7 @@ export function validateGifWorkerRequest(
     const delayMs = msg['delayMs'];
     const stage = msg['stage'];
     const rgbaBuffer = msg['rgbaBuffer'];
+    const guaranteedOpaque = msg['guaranteedOpaque'];
     if (
       typeof frameIndex !== 'number' ||
       !Number.isInteger(frameIndex) ||
@@ -178,7 +191,8 @@ export function validateGifWorkerRequest(
       !Number.isFinite(delayMs) ||
       delayMs < 0 ||
       typeof stage !== 'string' ||
-      !(rgbaBuffer instanceof ArrayBuffer)
+      !(rgbaBuffer instanceof ArrayBuffer) ||
+      (guaranteedOpaque !== undefined && typeof guaranteedOpaque !== 'boolean')
     ) {
       return { ok: false, jobId, message: 'GIF worker ENCODE_FRAME payload is invalid.' };
     }
@@ -191,6 +205,7 @@ export function validateGifWorkerRequest(
         delayMs,
         stage,
         rgbaBuffer,
+        ...(guaranteedOpaque !== undefined ? { guaranteedOpaque } : {}),
       },
     };
   }
@@ -226,6 +241,15 @@ function classifyEncodingError(error: unknown): {
   return { code: 'ENCODING_FAILED', message: 'GIF encoding failed due to an unexpected error.' };
 }
 
+interface GifStreamLike {
+  writeByte(byte: number): void;
+  writeBytesView(data: Uint8Array, offset?: number, byteLength?: number): void;
+}
+
+type GifEncoderWithStream = GifEncoderInstance & {
+  readonly stream?: GifStreamLike | undefined;
+};
+
 interface ActiveGifJobState {
   readonly jobId: number;
   readonly widthPx: number;
@@ -237,8 +261,79 @@ interface ActiveGifJobState {
   readonly backgroundHexColor: string;
   readonly loopRepeatCount: number;
   readonly startedMs: number;
-  gif: GifEncoderInstance | null;
+  gif: GifEncoderWithStream | null;
   encodedFrames: number;
+  /** M7C-5A (H3): Per-job reusable Int32Array(65536) palette lookup table. */
+  paletteLut: Int32Array | null;
+  /** M7C-5A (H7): Exact consecutive duplicate frame cache (zero-loss LZW block reuse). */
+  lastFrameRgba: Uint8ClampedArray | null;
+  lastColorTableBits: number;
+  lastColorTableBytes: Uint8Array | null;
+  lastLzwBytes: Uint8Array | null;
+  lastHasTransparent: boolean;
+  lastTransparentIndex: number;
+}
+
+function gifColorTableBits(paletteLength: number): number {
+  return Math.max(Math.ceil(Math.log2(Math.max(1, paletteLength))), 1);
+}
+
+function buildGifColorTableBytes(palette: GifPalette, colorTableBits: number): Uint8Array {
+  const tableLen = 1 << colorTableBits;
+  const out = new Uint8Array(tableLen * 3);
+  for (let i = 0; i < tableLen; i += 1) {
+    if (i < palette.length) {
+      const color = palette[i]!;
+      const o = i * 3;
+      out[o] = color[0] & 0xff;
+      out[o + 1] = color[1] & 0xff;
+      out[o + 2] = color[2] & 0xff;
+    }
+  }
+  return out;
+}
+
+function writeDuplicateGifFrame(
+  stream: GifStreamLike,
+  widthPx: number,
+  heightPx: number,
+  delayMs: number,
+  colorTableBits: number,
+  colorTableBytes: Uint8Array,
+  lzwBytes: Uint8Array,
+  hasTransparent: boolean,
+  transparentIndex: number,
+): void {
+  const delayCs = Math.round(delayMs / 10);
+  const disp = 2 << 2; // Match gifenc dispose: 2
+  const transpFlag = hasTransparent ? 1 : 0;
+  const tIdx = hasTransparent ? transparentIndex & 0xff : 0;
+
+  // Graphic Control Extension (8 bytes)
+  stream.writeByte(0x21);
+  stream.writeByte(0xf9);
+  stream.writeByte(4);
+  stream.writeByte(disp | transpFlag);
+  stream.writeByte(delayCs & 0xff);
+  stream.writeByte((delayCs >> 8) & 0xff);
+  stream.writeByte(tIdx);
+  stream.writeByte(0x00);
+
+  // Image Descriptor with Local Color Table (10 bytes)
+  stream.writeByte(0x2c);
+  stream.writeByte(0);
+  stream.writeByte(0);
+  stream.writeByte(0);
+  stream.writeByte(0);
+  stream.writeByte(widthPx & 0xff);
+  stream.writeByte((widthPx >> 8) & 0xff);
+  stream.writeByte(heightPx & 0xff);
+  stream.writeByte((heightPx >> 8) & 0xff);
+  stream.writeByte(0x80 | (colorTableBits - 1));
+
+  // Local Color Table + cached exact LZW sub-blocks
+  stream.writeBytesView(colorTableBytes, 0, colorTableBytes.byteLength);
+  stream.writeBytesView(lzwBytes, 0, lzwBytes.byteLength);
 }
 
 /**
@@ -260,6 +355,12 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
       }
       activeJob.gif = null;
     }
+    if (activeJob) {
+      activeJob.paletteLut = null;
+      activeJob.lastFrameRgba = null;
+      activeJob.lastColorTableBytes = null;
+      activeJob.lastLzwBytes = null;
+    }
     activeJob = null;
   };
 
@@ -268,11 +369,45 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
     rgba: Uint8ClampedArray,
     frameIndex: number,
     delayMs: number,
+    guaranteedOpaque: boolean,
   ): void => {
     const gif = job.gif;
     if (!gif) {
       throw new Error('GIF encoder instance has already been released.');
     }
+
+    // M7C-5A (H7): Exact consecutive byte-for-byte duplicate reuse (zero-loss LZW block copy).
+    // Preserves exact frame count, GCE delay, dispose: 2, transparency, loop metadata, and SHA-256.
+    if (
+      frameIndex > 0 &&
+      gif.stream &&
+      job.lastFrameRgba !== null &&
+      job.lastColorTableBytes !== null &&
+      job.lastLzwBytes !== null &&
+      areRgbaFramesEqual(job.lastFrameRgba, rgba)
+    ) {
+      writeDuplicateGifFrame(
+        gif.stream,
+        job.widthPx,
+        job.heightPx,
+        delayMs,
+        job.lastColorTableBits,
+        job.lastColorTableBytes,
+        job.lastLzwBytes,
+        job.lastHasTransparent,
+        job.lastTransparentIndex,
+      );
+      return;
+    }
+
+    // Snapshot pre-composite RGBA before any in-place compositing so H7 compares apples-to-apples.
+    if (!job.lastFrameRgba || job.lastFrameRgba.byteLength !== rgba.byteLength) {
+      job.lastFrameRgba = new Uint8ClampedArray(rgba.byteLength);
+    }
+    job.lastFrameRgba.set(rgba);
+
+    const paletteLut = job.paletteLut ?? (job.paletteLut = createGifPaletteLutCache());
+    const preWriteLen = gif.bytesView().byteLength;
 
     if (job.transparentBackground) {
       const palette = quantize(rgba, job.maxColors, {
@@ -282,25 +417,50 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
         clearAlphaThreshold: 127,
         clearAlphaColor: 0,
       });
-      const indexed = applyPalette(rgba, palette, 'rgba4444');
+      const indexed = applyPaletteFastExact(rgba, palette, 'rgba4444', paletteLut);
       const transparentIndex = palette.findIndex((entry) => entry.length >= 4 && entry[3] === 0);
       const hasTransparent = transparentIndex >= 0;
+      const resolvedTIdx = hasTransparent ? transparentIndex : 0;
 
       gif.writeFrame(indexed, job.widthPx, job.heightPx, {
         palette,
         delay: delayMs,
         repeat: job.loopRepeatCount,
         transparent: hasTransparent,
-        transparentIndex: hasTransparent ? transparentIndex : 0,
+        transparentIndex: resolvedTIdx,
         dispose: 2,
         first: frameIndex === 0,
       });
+
+      if (palette.length > 0) {
+        const bits = gifColorTableBits(palette.length);
+        const lctLen = 3 * (1 << bits);
+        const headerBytes =
+          frameIndex === 0
+            ? 6 + 7 + lctLen + (job.loopRepeatCount >= 0 ? 19 : 0) + 8 + 10
+            : 8 + 10 + lctLen;
+        const postView = gif.bytesView();
+        const lzwStart = preWriteLen + headerBytes;
+        if (lzwStart >= preWriteLen && lzwStart <= postView.byteLength) {
+          job.lastColorTableBits = bits;
+          job.lastColorTableBytes = buildGifColorTableBytes(palette, bits);
+          job.lastLzwBytes = new Uint8Array(postView.subarray(lzwStart, postView.byteLength));
+          job.lastHasTransparent = hasTransparent;
+          job.lastTransparentIndex = resolvedTIdx;
+        }
+      } else {
+        job.lastColorTableBytes = null;
+        job.lastLzwBytes = null;
+      }
     } else {
-      const opaqueRgba = compositeRgbaOverSolidBackground(rgba, job.backgroundHexColor, {
-        inPlace: true,
-      });
+      // M7C-5A (H1): Bypass redundant compositing ONLY when caller explicitly guarantees alpha === 255.
+      const opaqueRgba = guaranteedOpaque
+        ? rgba
+        : compositeRgbaOverSolidBackground(rgba, job.backgroundHexColor, {
+            inPlace: true,
+          });
       const palette = quantize(opaqueRgba, job.maxColors, { format: 'rgb565' });
-      const indexed = applyPalette(opaqueRgba, palette, 'rgb565');
+      const indexed = applyPaletteFastExact(opaqueRgba, palette, 'rgb565', paletteLut);
 
       gif.writeFrame(indexed, job.widthPx, job.heightPx, {
         palette,
@@ -310,6 +470,27 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
         dispose: 2,
         first: frameIndex === 0,
       });
+
+      if (palette.length > 0) {
+        const bits = gifColorTableBits(palette.length);
+        const lctLen = 3 * (1 << bits);
+        const headerBytes =
+          frameIndex === 0
+            ? 6 + 7 + lctLen + (job.loopRepeatCount >= 0 ? 19 : 0) + 8 + 10
+            : 8 + 10 + lctLen;
+        const postView = gif.bytesView();
+        const lzwStart = preWriteLen + headerBytes;
+        if (lzwStart >= preWriteLen && lzwStart <= postView.byteLength) {
+          job.lastColorTableBits = bits;
+          job.lastColorTableBytes = buildGifColorTableBytes(palette, bits);
+          job.lastLzwBytes = new Uint8Array(postView.subarray(lzwStart, postView.byteLength));
+          job.lastHasTransparent = false;
+          job.lastTransparentIndex = 0;
+        }
+      } else {
+        job.lastColorTableBytes = null;
+        job.lastLzwBytes = null;
+      }
     }
   };
 
@@ -355,8 +536,13 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
           releaseActiveJob();
         }
         try {
-          const initialCapacity = Math.min(262_144, Math.max(8192, req.widthPx * req.heightPx));
-          const gif = GIFEncoder({ initialCapacity });
+          const initialCapacity = computeInitialGifStreamCapacity(
+            req.widthPx,
+            req.heightPx,
+            req.totalFrames,
+            req.transparentBackground,
+          );
+          const gif = GIFEncoder({ initialCapacity }) as GifEncoderWithStream;
           activeJob = {
             jobId: req.jobId,
             widthPx: req.widthPx,
@@ -370,6 +556,13 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
             startedMs: nowMs(),
             gif,
             encodedFrames: 0,
+            paletteLut: createGifPaletteLutCache(),
+            lastFrameRgba: null,
+            lastColorTableBits: 0,
+            lastColorTableBytes: null,
+            lastLzwBytes: null,
+            lastHasTransparent: false,
+            lastTransparentIndex: 0,
           };
           deps.postResponse({ type: 'READY', jobId: req.jobId });
         } catch (err) {
@@ -421,7 +614,7 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
         const frameStartMs = nowMs();
         try {
           const rgba = new Uint8ClampedArray(req.rgbaBuffer);
-          encodeSingleFrame(job, rgba, req.frameIndex, req.delayMs);
+          encodeSingleFrame(job, rgba, req.frameIndex, req.delayMs, req.guaranteedOpaque === true);
           job.encodedFrames += 1;
           deps.postResponse({
             type: 'FRAME_ENCODED',

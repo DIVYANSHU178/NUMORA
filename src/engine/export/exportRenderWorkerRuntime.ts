@@ -994,6 +994,10 @@ export function createExportRenderWorkerRuntime(
               if (inFlightCount === 1) {
                 scheduleAckTimer();
               }
+              const isGuaranteedOpaque =
+                owned.fullGl !== null &&
+                owned.drawState !== null &&
+                owned.drawState.clearRgba.a >= 1;
               try {
                 port.postMessage(
                   {
@@ -1003,6 +1007,7 @@ export function createExportRenderWorkerRuntime(
                     delayMs: desc.delayMs,
                     stage: desc.stage,
                     rgbaBuffer,
+                    ...(isGuaranteedOpaque ? { guaranteedOpaque: true } : {}),
                   },
                   [rgbaBuffer],
                 );
