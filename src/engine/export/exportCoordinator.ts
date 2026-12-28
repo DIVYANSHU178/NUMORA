@@ -12,7 +12,10 @@ import {
   tryAcquireExportRenderWorkerSurface,
   type WorkerExportSurfaceHandle,
 } from './exportRenderWorkerAdapter';
-import type { ExportRenderWorkerClientOptions } from './exportRenderWorkerClient';
+import {
+  canUseExportRenderWorker,
+  type ExportRenderWorkerClientOptions,
+} from './exportRenderWorkerClient';
 import { ExportResourceRegistry } from './exportResources';
 import {
   ExportError,
@@ -406,6 +409,123 @@ export function createExportCoordinator(options: ExportCoordinatorOptions = {}):
         return pixels;
       };
 
+      const canTryRenderWorker =
+        shouldTryRenderWorker &&
+        (options.renderWorkerClient?.isWorkerSupported
+          ? options.renderWorkerClient.isWorkerSupported()
+          : canUseExportRenderWorker());
+
+      const renderFrameBlob = async (
+        elapsedMs: number,
+        mimeType: 'image/png' | 'image/jpeg',
+        quality?: number,
+      ): Promise<Blob | null> => {
+        assertCurrent();
+        if (!canTryRenderWorker) {
+          return null;
+        }
+        const surface = await ensureSurface();
+        if (surface.backend !== 'webgl2-worker') {
+          return null;
+        }
+        if (!emittedRenderingStage && !hasReportedEncodingProgress && isJobStillCurrent()) {
+          emittedRenderingStage = true;
+          emitSnapshot({
+            status: 'RENDERING',
+            jobId,
+            progress: makeProgress(
+              jobId,
+              'RENDERING',
+              40,
+              8,
+              20,
+              'Rendering & encoding frame in worker...',
+            ),
+            result: null,
+            error: null,
+          });
+        }
+        const blob = await surface.renderFrameToBlob(elapsedMs, mimeType, quality);
+        assertCurrent();
+        return blob;
+      };
+
+      const runGifWorkerRelay = async (
+        params: import('./exportTypes').ExportGifWorkerRelayParams,
+      ): Promise<boolean> => {
+        assertCurrent();
+        if (!canTryRenderWorker) {
+          try {
+            params.port.close();
+          } catch {
+            // Ignore close failure
+          }
+          return false;
+        }
+        const surface = await ensureSurface();
+        if (surface.backend !== 'webgl2-worker') {
+          try {
+            params.port.close();
+          } catch {
+            // Ignore close failure
+          }
+          return false;
+        }
+        if (!emittedRenderingStage && !hasReportedEncodingProgress && isJobStillCurrent()) {
+          emittedRenderingStage = true;
+          emitSnapshot({
+            status: 'RENDERING',
+            jobId,
+            progress: makeProgress(
+              jobId,
+              'RENDERING',
+              40,
+              8,
+              20,
+              'Relaying frames directly between workers...',
+            ),
+            result: null,
+            error: null,
+          });
+        }
+        await surface.runGifRelay(params);
+        assertCurrent();
+        return true;
+      };
+
+      const runVideoWorkerExport = async (
+        params: import('./exportTypes').ExportVideoWorkerParams,
+      ): Promise<{ readonly buffer: ArrayBuffer; readonly mimeType: string } | null> => {
+        assertCurrent();
+        if (!canTryRenderWorker) {
+          return null;
+        }
+        const surface = await ensureSurface();
+        if (surface.backend !== 'webgl2-worker') {
+          return null;
+        }
+        if (!emittedRenderingStage && !hasReportedEncodingProgress && isJobStillCurrent()) {
+          emittedRenderingStage = true;
+          emitSnapshot({
+            status: 'RENDERING',
+            jobId,
+            progress: makeProgress(
+              jobId,
+              'RENDERING',
+              40,
+              8,
+              20,
+              `Encoding ${params.format} inside render worker...`,
+            ),
+            result: null,
+            error: null,
+          });
+        }
+        const output = await surface.runVideoExport(params);
+        assertCurrent();
+        return output;
+      };
+
       emitSnapshot({
         status: 'ENCODING',
         jobId,
@@ -427,6 +547,7 @@ export function createExportCoordinator(options: ExportCoordinatorOptions = {}):
         signal: abortController.signal,
         resources: registry,
         renderFrameRgba,
+        ...(canTryRenderWorker ? { renderFrameBlob, runGifWorkerRelay, runVideoWorkerExport } : {}),
         onProgress: (completedWork, totalWork, statusText) => {
           if (!isJobStillCurrent()) {
             return;

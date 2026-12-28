@@ -83,6 +83,8 @@ test.describe('NUMORA M7C-2 OffscreenCanvas Export Render Worker E2E', () => {
         m7cRenderWorkers: number;
         m7cGifWorkers: number;
         m7cRenderFrames: number;
+        m7cBlobFrames: number;
+        m7cRelayTotalFrames: number;
         m7cRenderMs: number;
         m7cReadbackMs: number;
         m7cWorkerTerminateCalls: number;
@@ -94,6 +96,8 @@ test.describe('NUMORA M7C-2 OffscreenCanvas Export Render Worker E2E', () => {
       g.m7cRenderWorkers = 0;
       g.m7cGifWorkers = 0;
       g.m7cRenderFrames = 0;
+      g.m7cBlobFrames = 0;
+      g.m7cRelayTotalFrames = 0;
       g.m7cRenderMs = 0;
       g.m7cReadbackMs = 0;
       g.m7cWorkerTerminateCalls = 0;
@@ -134,6 +138,7 @@ test.describe('NUMORA M7C-2 OffscreenCanvas Export Render Worker E2E', () => {
             this.addEventListener('message', (ev) => {
               const d = ev.data as {
                 type?: string;
+                totalFrames?: number;
                 renderMs?: number;
                 readbackMs?: number;
                 message?: string;
@@ -141,6 +146,13 @@ test.describe('NUMORA M7C-2 OffscreenCanvas Export Render Worker E2E', () => {
               };
               if (d?.type === 'FRAME_RGBA') {
                 g.m7cRenderFrames += 1;
+                g.m7cRenderMs += d.renderMs ?? 0;
+                g.m7cReadbackMs += d.readbackMs ?? 0;
+              } else if (d?.type === 'FRAME_BLOB') {
+                g.m7cBlobFrames += 1;
+                g.m7cRenderMs += d.renderMs ?? 0;
+              } else if (d?.type === 'RELAY_COMPLETE') {
+                g.m7cRelayTotalFrames += d.totalFrames ?? 0;
                 g.m7cRenderMs += d.renderMs ?? 0;
                 g.m7cReadbackMs += d.readbackMs ?? 0;
               } else if (d?.type === 'ERROR') {
@@ -204,6 +216,7 @@ test.describe('NUMORA M7C-2 OffscreenCanvas Export Render Worker E2E', () => {
       const g = window as unknown as {
         m7cRenderWorkers: number;
         m7cRenderFrames: number;
+        m7cBlobFrames: number;
         m7cMainReadPixelsCalls: number;
         m7cWorkerTerminateCalls: number;
         m7cWorkerErrors: string[];
@@ -212,6 +225,7 @@ test.describe('NUMORA M7C-2 OffscreenCanvas Export Render Worker E2E', () => {
       return {
         renderWorkers: g.m7cRenderWorkers,
         renderFrames: g.m7cRenderFrames,
+        blobFrames: g.m7cBlobFrames,
         mainReadPixelsCalls: g.m7cMainReadPixelsCalls,
         terminateCalls: g.m7cWorkerTerminateCalls,
         workerErrors: g.m7cWorkerErrors,
@@ -219,23 +233,26 @@ test.describe('NUMORA M7C-2 OffscreenCanvas Export Render Worker E2E', () => {
       };
     });
     expect(afterPng.renderWorkers).toBe(1);
-    expect(afterPng.renderFrames).toBe(1);
+    expect(afterPng.blobFrames).toBe(1);
+    expect(afterPng.renderFrames).toBe(0);
     expect(afterPng.mainReadPixelsCalls).toBe(0);
     expect(afterPng.terminateCalls).toBe(1);
     expect(afterPng.workerErrors).toEqual([]);
     expect(afterPng.transferCalls).toBe(0);
 
-    // 3. GIF export MUST run both exportRender worker AND gifEncoder worker concurrently
+    // 3. GIF export MUST run both exportRender worker AND gifEncoder worker via direct MessageChannel relay
     await dialog.getByRole('button', { name: 'Export Another' }).click();
     await dialog.getByRole('radio', { name: /GIF/i }).click();
     await dialog.getByRole('button', { name: 'Preview', exact: true }).click();
     await page.evaluate(() => {
       const g = window as unknown as {
         m7cRenderFrames: number;
+        m7cRelayTotalFrames: number;
         m7cRenderMs: number;
         m7cReadbackMs: number;
       };
       g.m7cRenderFrames = 0;
+      g.m7cRelayTotalFrames = 0;
       g.m7cRenderMs = 0;
       g.m7cReadbackMs = 0;
     });
@@ -247,6 +264,7 @@ test.describe('NUMORA M7C-2 OffscreenCanvas Export Render Worker E2E', () => {
         m7cRenderWorkers: number;
         m7cGifWorkers: number;
         m7cRenderFrames: number;
+        m7cRelayTotalFrames: number;
         m7cRenderMs: number;
         m7cReadbackMs: number;
         m7cMainReadPixelsCalls: number;
@@ -259,6 +277,7 @@ test.describe('NUMORA M7C-2 OffscreenCanvas Export Render Worker E2E', () => {
         renderWorkers: g.m7cRenderWorkers,
         gifWorkers: g.m7cGifWorkers,
         renderFrames: g.m7cRenderFrames,
+        relayTotalFrames: g.m7cRelayTotalFrames,
         renderMs: Math.round(g.m7cRenderMs),
         readbackMs: Math.round(g.m7cReadbackMs),
         mainReadPixelsCalls: g.m7cMainReadPixelsCalls,
@@ -270,7 +289,8 @@ test.describe('NUMORA M7C-2 OffscreenCanvas Export Render Worker E2E', () => {
     });
     expect(afterGif.renderWorkers).toBe(2);
     expect(afterGif.gifWorkers).toBe(1);
-    expect(afterGif.renderFrames).toBe(98);
+    expect(afterGif.relayTotalFrames).toBe(98);
+    expect(afterGif.renderFrames).toBe(0);
     expect(afterGif.mainReadPixelsCalls).toBe(0);
     expect(afterGif.terminateCalls).toBe(2);
     expect(afterGif.workerErrors).toEqual([]);

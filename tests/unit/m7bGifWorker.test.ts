@@ -16,12 +16,12 @@ import {
   extractTightOwnedArrayBuffer,
   openGifWorkerSession,
   type GifWorkerLike,
+  type GifWorkerOutgoingMessage,
 } from '../../src/engine/export/gifWorkerClient';
 import {
   createGifWorkerRuntime,
   hasValidGif89aStructure,
   validateGifWorkerRequest,
-  type GifWorkerRequest,
   type GifWorkerResponse,
 } from '../../src/engine/export/gifWorkerRuntime';
 
@@ -123,7 +123,7 @@ function makeGifRequest(overrides: Partial<ExportRequest> = {}): ExportRequest {
 
 function createInProcessGifWorker(options?: {
   readonly interceptPost?: (
-    msg: GifWorkerRequest,
+    msg: GifWorkerOutgoingMessage,
     transfer: Transferable[] | undefined,
     forward: () => void,
     emit: (res: unknown) => void,

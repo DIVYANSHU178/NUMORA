@@ -7,6 +7,9 @@ import {
   type ExportRenderWorkerErrorCode,
   type ExportRenderWorkerRequest,
   type ExportRenderWorkerResponse,
+  type GifRelayFrameDescriptor,
+  type VideoExportFrameDescriptor,
+  type VideoExportMuxerCodec,
 } from './exportRenderWorkerProtocol';
 
 export interface ExportRenderWorkerLike {
@@ -109,19 +112,66 @@ export type ExportRenderFrameOutcome =
       readonly renderMs?: number | undefined;
     };
 
+export interface ExportGifRelayParams {
+  readonly gifJobId: number;
+  readonly port: MessagePort;
+  readonly frames: readonly GifRelayFrameDescriptor[];
+  readonly signal?: AbortSignal | undefined;
+  readonly onProgress: (
+    frameIndex: number,
+    totalFrames: number,
+    stage: string,
+    encodeMs: number,
+  ) => void;
+}
+
+export interface ExportGifRelayResult {
+  readonly totalFrames: number;
+  readonly renderMs: number;
+  readonly readbackMs: number;
+}
+
+export interface ExportVideoWorkerRequestParams {
+  readonly format: 'WEBM' | 'MP4';
+  readonly fps: number;
+  readonly bitrateBps: number;
+  readonly codec: string;
+  readonly muxerCodec: VideoExportMuxerCodec;
+  readonly outputMimeType: string;
+  readonly fallbackOpaqueHex: string;
+  readonly frames: readonly VideoExportFrameDescriptor[];
+  readonly signal?: AbortSignal | undefined;
+  readonly onProgress: (frameIndex: number, totalFrames: number, stage: string) => void;
+}
+
+export interface ExportVideoWorkerResult {
+  readonly containerBuffer: ArrayBuffer;
+  readonly mimeType: string;
+  readonly totalFrames: number;
+  readonly renderMs: number;
+  readonly encodeMs: number;
+}
+
 export interface ExportRenderWorkerSession {
   readonly jobId: number;
   readonly capabilities: ExportRenderCapabilitiesInfo;
   renderFrame(params: ExportRenderFrameRequestParams): Promise<ExportRenderFrameOutcome>;
+  runGifRelay(params: ExportGifRelayParams): Promise<ExportGifRelayResult>;
+  runVideoExport(params: ExportVideoWorkerRequestParams): Promise<ExportVideoWorkerResult>;
   cancel(): void;
   dispose(): void;
   isClosed(): boolean;
 }
 
 interface PendingRequest {
-  readonly expectedType: 'SCENE_READY' | 'FRAME';
+  readonly expectedType: 'SCENE_READY' | 'FRAME' | 'GIF_RELAY' | 'VIDEO_EXPORT';
   readonly requestId?: number | undefined;
   readonly frameIndex?: number | undefined;
+  readonly onRelayProgress?:
+    | ((frameIndex: number, totalFrames: number, stage: string, encodeMs: number) => void)
+    | undefined;
+  readonly onVideoProgress?:
+    ((frameIndex: number, totalFrames: number, stage: string) => void) | undefined;
   readonly resolve: (response: ExportRenderWorkerResponse) => void;
   readonly reject: (error: ExportRenderWorkerError) => void;
   readonly cleanupAbort?: (() => void) | undefined;
@@ -354,6 +404,56 @@ export async function openExportRenderWorkerSession(
           ),
           'DISPOSE',
         );
+        return;
+      }
+    }
+
+    if (waiter.expectedType === 'GIF_RELAY') {
+      if (msg.type === 'RELAY_PROGRESS') {
+        if (waiter.requestId !== undefined && msg.requestId !== waiter.requestId) {
+          return;
+        }
+        waiter.onRelayProgress?.(msg.frameIndex, msg.totalFrames, msg.stage, msg.encodeMs);
+        return;
+      }
+      if (msg.type !== 'RELAY_COMPLETE') {
+        failAndTerminate(
+          new ExportRenderWorkerError(
+            'INVALID_MESSAGE',
+            `Expected RELAY_COMPLETE response, got "${msg.type}".`,
+            jobId,
+            'protocol',
+          ),
+          'DISPOSE',
+        );
+        return;
+      }
+      if (waiter.requestId !== undefined && msg.requestId !== waiter.requestId) {
+        return;
+      }
+    }
+
+    if (waiter.expectedType === 'VIDEO_EXPORT') {
+      if (msg.type === 'VIDEO_PROGRESS') {
+        if (waiter.requestId !== undefined && msg.requestId !== waiter.requestId) {
+          return;
+        }
+        waiter.onVideoProgress?.(msg.frameIndex, msg.totalFrames, msg.stage);
+        return;
+      }
+      if (msg.type !== 'VIDEO_COMPLETE') {
+        failAndTerminate(
+          new ExportRenderWorkerError(
+            'INVALID_MESSAGE',
+            `Expected VIDEO_COMPLETE response, got "${msg.type}".`,
+            jobId,
+            'protocol',
+          ),
+          'DISPOSE',
+        );
+        return;
+      }
+      if (waiter.requestId !== undefined && msg.requestId !== waiter.requestId) {
         return;
       }
     }
@@ -601,6 +701,208 @@ export async function openExportRenderWorkerSession(
             new ExportRenderWorkerError(
               'RENDER_FAILED',
               err instanceof Error ? err.message : 'Failed to post RENDER_FRAME to worker.',
+              jobId,
+              'render',
+            ),
+          );
+        }
+      });
+    },
+
+    runGifRelay(params) {
+      const closePort = (): void => {
+        try {
+          params.port.close();
+        } catch {
+          // Ignore close failures
+        }
+      };
+      if (params.signal?.aborted) {
+        closePort();
+        failAndTerminate(
+          new ExportRenderWorkerError('CANCELLED', 'Export GIF relay cancelled.', jobId, 'render'),
+          'CANCEL',
+        );
+        return Promise.reject(
+          new ExportRenderWorkerError('CANCELLED', 'Export GIF relay cancelled.', jobId, 'render'),
+        );
+      }
+      if (closed || pending) {
+        closePort();
+        return Promise.reject(
+          new ExportRenderWorkerError(
+            'INVALID_MESSAGE',
+            closed
+              ? 'Export render worker session is already closed.'
+              : 'Export render worker already has an active request.',
+            jobId,
+            'render',
+          ),
+        );
+      }
+
+      const requestId = nextRequestId++;
+      return new Promise<ExportGifRelayResult>((resolve, reject) => {
+        const onRelayAbort = () => {
+          failAndTerminate(
+            new ExportRenderWorkerError(
+              'CANCELLED',
+              'Export GIF relay cancelled.',
+              jobId,
+              'render',
+            ),
+            'CANCEL',
+          );
+        };
+        params.signal?.addEventListener('abort', onRelayAbort, { once: true });
+
+        pending = {
+          expectedType: 'GIF_RELAY',
+          requestId,
+          onRelayProgress: params.onProgress,
+          cleanupAbort: () => params.signal?.removeEventListener('abort', onRelayAbort),
+          resolve: (resp) => {
+            if (resp.type !== 'RELAY_COMPLETE') {
+              reject(
+                new ExportRenderWorkerError(
+                  'INVALID_MESSAGE',
+                  'Unexpected GIF relay completion response.',
+                  jobId,
+                  'protocol',
+                ),
+              );
+              return;
+            }
+            resolve({
+              totalFrames: resp.totalFrames,
+              renderMs: resp.renderMs,
+              readbackMs: resp.readbackMs,
+            });
+          },
+          reject,
+        };
+
+        try {
+          worker.postMessage(
+            {
+              type: 'START_GIF_RELAY',
+              jobId,
+              requestId,
+              gifJobId: params.gifJobId,
+              port: params.port,
+              frames: params.frames,
+            },
+            [params.port],
+          );
+        } catch (err) {
+          closePort();
+          failAndTerminate(
+            new ExportRenderWorkerError(
+              'RENDER_FAILED',
+              err instanceof Error ? err.message : 'Failed to post START_GIF_RELAY to worker.',
+              jobId,
+              'render',
+            ),
+          );
+        }
+      });
+    },
+
+    runVideoExport(params) {
+      if (params.signal?.aborted) {
+        failAndTerminate(
+          new ExportRenderWorkerError(
+            'CANCELLED',
+            'Export video worker cancelled.',
+            jobId,
+            'render',
+          ),
+          'CANCEL',
+        );
+        return Promise.reject(
+          new ExportRenderWorkerError(
+            'CANCELLED',
+            'Export video worker cancelled.',
+            jobId,
+            'render',
+          ),
+        );
+      }
+      if (closed || pending) {
+        return Promise.reject(
+          new ExportRenderWorkerError(
+            'INVALID_MESSAGE',
+            closed
+              ? 'Export render worker session is already closed.'
+              : 'Export render worker already has an active request.',
+            jobId,
+            'render',
+          ),
+        );
+      }
+
+      const requestId = nextRequestId++;
+      return new Promise<ExportVideoWorkerResult>((resolve, reject) => {
+        const onVideoAbort = () => {
+          failAndTerminate(
+            new ExportRenderWorkerError(
+              'CANCELLED',
+              'Export video worker cancelled.',
+              jobId,
+              'render',
+            ),
+            'CANCEL',
+          );
+        };
+        params.signal?.addEventListener('abort', onVideoAbort, { once: true });
+
+        pending = {
+          expectedType: 'VIDEO_EXPORT',
+          requestId,
+          onVideoProgress: params.onProgress,
+          cleanupAbort: () => params.signal?.removeEventListener('abort', onVideoAbort),
+          resolve: (resp) => {
+            if (resp.type !== 'VIDEO_COMPLETE') {
+              reject(
+                new ExportRenderWorkerError(
+                  'INVALID_MESSAGE',
+                  'Unexpected video export completion response.',
+                  jobId,
+                  'protocol',
+                ),
+              );
+              return;
+            }
+            resolve({
+              containerBuffer: resp.containerBuffer,
+              mimeType: resp.mimeType,
+              totalFrames: resp.totalFrames,
+              renderMs: resp.renderMs,
+              encodeMs: resp.encodeMs,
+            });
+          },
+          reject,
+        };
+
+        try {
+          worker.postMessage({
+            type: 'RUN_VIDEO_EXPORT',
+            jobId,
+            requestId,
+            format: params.format,
+            fps: params.fps,
+            bitrateBps: params.bitrateBps,
+            codec: params.codec,
+            muxerCodec: params.muxerCodec,
+            outputMimeType: params.outputMimeType,
+            fallbackOpaqueHex: params.fallbackOpaqueHex,
+            frames: params.frames,
+          });
+        } catch (err) {
+          failAndTerminate(
+            new ExportRenderWorkerError(
+              'RENDER_FAILED',
+              err instanceof Error ? err.message : 'Failed to post RUN_VIDEO_EXPORT to worker.',
               jobId,
               'render',
             ),

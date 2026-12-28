@@ -312,6 +312,43 @@ export interface ExportResourceTracker {
   releaseAll(): void;
 }
 
+/** Optional direct worker-to-worker GIF frame relay parameters (M7C-3). */
+export interface ExportGifWorkerRelayParams {
+  readonly gifJobId: number;
+  readonly port: MessagePort;
+  readonly frames: readonly {
+    readonly frameIndex: number;
+    readonly delayMs: number;
+    readonly renderElapsedMs: number;
+    readonly stage: string;
+  }[];
+  readonly onFrameEncoded: (
+    frameIndex: number,
+    totalFrames: number,
+    stage: string,
+    encodeMs: number,
+  ) => void;
+}
+
+/** Optional worker-side WebCodecs video encoding parameters (M7C-3). */
+export interface ExportVideoWorkerParams {
+  readonly format: 'WEBM' | 'MP4';
+  readonly fps: number;
+  readonly bitrateBps: number;
+  readonly codec: string;
+  readonly muxerCodec: 'V_VP9' | 'V_VP8' | 'avc';
+  readonly outputMimeType: string;
+  readonly fallbackOpaqueHex: string;
+  readonly frames: readonly {
+    readonly frameIndex: number;
+    readonly renderElapsedMs: number;
+    readonly timestampUs: number;
+    readonly durationUs: number;
+    readonly stage: string;
+  }[];
+  readonly onFrameEncoded: (frameIndex: number, totalFrames: number, stage: string) => void;
+}
+
 /** Extension hook implemented by Phase 8.2+ format encoders without modifying P8.1 coordinator. */
 export interface ExportEncoderAdapter {
   readonly format: ExportFormat;
@@ -321,6 +358,23 @@ export interface ExportEncoderAdapter {
     readonly signal: AbortSignal;
     readonly resources: ExportResourceTracker;
     readonly renderFrameRgba: (elapsedMs: number) => Promise<Uint8ClampedArray>;
+    /** M7C-3: optional direct worker OffscreenCanvas.convertToBlob() hook (returns null when unavailable pre-frame-0). */
+    readonly renderFrameBlob?:
+      | ((
+          elapsedMs: number,
+          mimeType: 'image/png' | 'image/jpeg',
+          quality?: number,
+        ) => Promise<Blob | null>)
+      | undefined;
+    /** M7C-3: optional direct worker-to-worker MessageChannel GIF relay (returns false when unavailable pre-frame-0). */
+    readonly runGifWorkerRelay?:
+      ((params: ExportGifWorkerRelayParams) => Promise<boolean>) | undefined;
+    /** M7C-3: optional worker-side WebCodecs + muxer video encoding (returns null when unavailable pre-frame-0). */
+    readonly runVideoWorkerExport?:
+      | ((
+          params: ExportVideoWorkerParams,
+        ) => Promise<{ readonly buffer: ArrayBuffer; readonly mimeType: string } | null>)
+      | undefined;
     readonly onProgress: (completedWork: number, totalWork: number, statusText: string) => void;
   }): Promise<{
     readonly blob: Blob;

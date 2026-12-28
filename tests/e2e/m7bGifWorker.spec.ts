@@ -59,7 +59,8 @@ test.describe('NUMORA M7B GIF Web Worker Export E2E', () => {
       window.Worker = class TrackedWorker extends NativeWorker {
         constructor(scriptURL: string | URL, options?: WorkerOptions) {
           super(scriptURL, options);
-          if (String(scriptURL).includes('gifEncoder')) {
+          const urlStr = String(scriptURL);
+          if (urlStr.includes('gifEncoder')) {
             g.m7bWorkers += 1;
             const sentTimes = new Map<number, number>();
             const origPost = this.postMessage.bind(this);
@@ -89,6 +90,19 @@ test.describe('NUMORA M7B GIF Web Worker Export E2E', () => {
                   g.m7bWorkerRoundTripMs += performance.now() - tSent;
                   sentTimes.delete(d.frameIndex);
                 }
+              }
+            });
+          } else if (urlStr.includes('exportRender')) {
+            this.addEventListener('message', (ev) => {
+              const d = ev.data as {
+                type?: string;
+                totalFrames?: number;
+                encodeMs?: number;
+              };
+              if (d?.type === 'RELAY_PROGRESS') {
+                g.m7bWorkerEncodeMs += d.encodeMs ?? 0;
+              } else if (d?.type === 'RELAY_COMPLETE' && typeof d.totalFrames === 'number') {
+                g.m7bWorkerFrames += d.totalFrames;
               }
             });
           }
@@ -167,9 +181,9 @@ test.describe('NUMORA M7B GIF Web Worker Export E2E', () => {
       const totalBlockedMs = Math.round(g.m7bLongTasks.reduce((a, b) => a + b, 0));
       const readPixelsMs = Math.round(g.m7bReadPixelsMs);
       const avgIpcOverheadMs =
-        g.m7bWorkerFrames > 0
+        g.m7bWorkerRoundTripMs > 0 && g.m7bWorkerFrames > 0
           ? Number(((g.m7bWorkerRoundTripMs - g.m7bWorkerEncodeMs) / g.m7bWorkerFrames).toFixed(2))
-          : -1;
+          : 0;
       return {
         longTaskCount: g.m7bLongTasks.length,
         totalBlockedMs,

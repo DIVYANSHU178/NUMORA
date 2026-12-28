@@ -14,7 +14,7 @@ export function createPngExportEncoder(options: PngEncoderOptions = {}): ExportE
   return {
     format: 'PNG',
     async encode(context) {
-      const { request, signal, resources, renderFrameRgba, onProgress } = context;
+      const { request, signal, resources, renderFrameRgba, renderFrameBlob, onProgress } = context;
 
       if (request.format !== 'PNG') {
         throw new ExportError(
@@ -29,8 +29,38 @@ export function createPngExportEncoder(options: PngEncoderOptions = {}): ExportE
         throw new ExportError('CANCELLED', 'PNG export cancelled.');
       }
 
+      const elapsedMs = request.elapsedMs ?? CANONICAL_ANIMATION_DURATION_MS;
+      const canUseWorkerBlob =
+        typeof renderFrameBlob === 'function' &&
+        !options.surfaceFactory &&
+        typeof OffscreenCanvas !== 'undefined' &&
+        typeof OffscreenCanvas.prototype.convertToBlob === 'function';
+
+      if (canUseWorkerBlob) {
+        onProgress(1, 3, 'Rendering & encoding lossless PNG in worker...');
+        const workerBlob = await renderFrameBlob(elapsedMs, 'image/png');
+        if (signal.aborted) {
+          throw new ExportError('CANCELLED', 'PNG export cancelled.');
+        }
+        if (workerBlob) {
+          if (workerBlob.size <= 0 || workerBlob.type !== 'image/png') {
+            throw new ExportError(
+              'ENCODING_FAILED',
+              `Worker PNG encoding returned invalid Blob (type="${workerBlob.type}", size=${workerBlob.size}).`,
+              { format: 'PNG' },
+            );
+          }
+          onProgress(3, 3, 'PNG ready.');
+          return {
+            blob: workerBlob,
+            mimeType: 'image/png',
+            filename: request.filename,
+          };
+        }
+      }
+
       onProgress(1, 3, 'Rendering PNG frame...');
-      const rgba = await renderFrameRgba(request.elapsedMs ?? CANONICAL_ANIMATION_DURATION_MS);
+      const rgba = await renderFrameRgba(elapsedMs);
 
       if (signal.aborted) {
         throw new ExportError('CANCELLED', 'PNG export cancelled before encoding.');

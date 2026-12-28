@@ -21,7 +21,7 @@ export function createJpegExportEncoder(options: JpegEncoderOptions = {}): Expor
   return {
     format: 'JPEG',
     async encode(context) {
-      const { request, signal, resources, renderFrameRgba, onProgress } = context;
+      const { request, signal, resources, renderFrameRgba, renderFrameBlob, onProgress } = context;
 
       if (request.format !== 'JPEG') {
         throw new ExportError(
@@ -50,9 +50,40 @@ export function createJpegExportEncoder(options: JpegEncoderOptions = {}): Expor
           ? request.background.hexColor
           : (options.defaultBackgroundColor ?? DEFAULT_JPEG_BACKGROUND_COLOR);
       const quality = request.quality ?? DEFAULT_JPEG_QUALITY;
+      const elapsedMs = request.elapsedMs ?? CANONICAL_ANIMATION_DURATION_MS;
+
+      const canUseWorkerBlob =
+        typeof renderFrameBlob === 'function' &&
+        !options.surfaceFactory &&
+        request.background.mode === 'solid' &&
+        typeof OffscreenCanvas !== 'undefined' &&
+        typeof OffscreenCanvas.prototype.convertToBlob === 'function';
+
+      if (canUseWorkerBlob) {
+        onProgress(1, 3, 'Rendering & encoding JPEG in worker...');
+        const workerBlob = await renderFrameBlob(elapsedMs, 'image/jpeg', quality);
+        if (signal.aborted) {
+          throw new ExportError('CANCELLED', 'JPEG export cancelled.');
+        }
+        if (workerBlob) {
+          if (workerBlob.size <= 0 || workerBlob.type !== 'image/jpeg') {
+            throw new ExportError(
+              'ENCODING_FAILED',
+              `Worker JPEG encoding returned invalid Blob (type="${workerBlob.type}", size=${workerBlob.size}).`,
+              { format: 'JPEG' },
+            );
+          }
+          onProgress(3, 3, 'JPEG ready.');
+          return {
+            blob: workerBlob,
+            mimeType: 'image/jpeg',
+            filename: request.filename,
+          };
+        }
+      }
 
       onProgress(1, 3, 'Rendering JPEG frame...');
-      const rgba = await renderFrameRgba(request.elapsedMs ?? CANONICAL_ANIMATION_DURATION_MS);
+      const rgba = await renderFrameRgba(elapsedMs);
 
       if (signal.aborted) {
         throw new ExportError('CANCELLED', 'JPEG export cancelled before compositing.');

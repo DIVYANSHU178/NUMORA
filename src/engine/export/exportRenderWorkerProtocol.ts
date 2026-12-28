@@ -22,6 +22,23 @@ export type ExportRenderWorkerLifecycleState =
 export type ExportRenderOutputMode = 'rgba' | 'blob';
 export type ExportRenderBlobMimeType = 'image/png' | 'image/jpeg';
 
+export interface GifRelayFrameDescriptor {
+  readonly frameIndex: number;
+  readonly delayMs: number;
+  readonly renderElapsedMs: number;
+  readonly stage: string;
+}
+
+export interface VideoExportFrameDescriptor {
+  readonly frameIndex: number;
+  readonly renderElapsedMs: number;
+  readonly timestampUs: number;
+  readonly durationUs: number;
+  readonly stage: string;
+}
+
+export type VideoExportMuxerCodec = 'V_VP9' | 'V_VP8' | 'avc';
+
 export interface ExportRenderAtlasMipPayload {
   readonly level: 0 | 1 | 2 | 3;
   readonly width: number;
@@ -83,6 +100,27 @@ export type ExportRenderWorkerRequest =
       readonly quality?: number | undefined;
     }
   | {
+      readonly type: 'START_GIF_RELAY';
+      readonly jobId: number;
+      readonly requestId: number;
+      readonly gifJobId: number;
+      readonly port: MessagePort;
+      readonly frames: readonly GifRelayFrameDescriptor[];
+    }
+  | {
+      readonly type: 'RUN_VIDEO_EXPORT';
+      readonly jobId: number;
+      readonly requestId: number;
+      readonly format: 'WEBM' | 'MP4';
+      readonly fps: number;
+      readonly bitrateBps: number;
+      readonly codec: string;
+      readonly muxerCodec: VideoExportMuxerCodec;
+      readonly outputMimeType: string;
+      readonly fallbackOpaqueHex: string;
+      readonly frames: readonly VideoExportFrameDescriptor[];
+    }
+  | {
       readonly type: 'CANCEL';
       readonly jobId: number;
     }
@@ -117,6 +155,41 @@ export type ExportRenderWorkerResponse =
       readonly blob: Blob;
       readonly mimeType: ExportRenderBlobMimeType;
       readonly renderMs?: number | undefined;
+    }
+  | {
+      readonly type: 'RELAY_PROGRESS';
+      readonly jobId: number;
+      readonly requestId: number;
+      readonly frameIndex: number;
+      readonly totalFrames: number;
+      readonly stage: string;
+      readonly encodeMs: number;
+    }
+  | {
+      readonly type: 'RELAY_COMPLETE';
+      readonly jobId: number;
+      readonly requestId: number;
+      readonly totalFrames: number;
+      readonly renderMs: number;
+      readonly readbackMs: number;
+    }
+  | {
+      readonly type: 'VIDEO_PROGRESS';
+      readonly jobId: number;
+      readonly requestId: number;
+      readonly frameIndex: number;
+      readonly totalFrames: number;
+      readonly stage: string;
+    }
+  | {
+      readonly type: 'VIDEO_COMPLETE';
+      readonly jobId: number;
+      readonly requestId: number;
+      readonly containerBuffer: ArrayBuffer;
+      readonly mimeType: string;
+      readonly totalFrames: number;
+      readonly renderMs: number;
+      readonly encodeMs: number;
     }
   | {
       readonly type: 'CANCELLED';
@@ -199,6 +272,17 @@ function isBitmapLike(value: unknown): value is ImageBitmap {
     isPositiveInteger(value['width']) &&
     isPositiveInteger(value['height'])
   );
+}
+
+function isMessagePortLike(value: unknown): value is MessagePort {
+  if (!isRecord(value)) {
+    return false;
+  }
+  return typeof value['postMessage'] === 'function' && typeof value['close'] === 'function';
+}
+
+function isValidMuxerCodec(value: unknown): value is VideoExportMuxerCodec {
+  return value === 'V_VP9' || value === 'V_VP8' || value === 'avc';
 }
 
 function validateBackground(value: unknown): value is ExportBackgroundConfig {
@@ -564,6 +648,138 @@ export function validateExportRenderWorkerRequest(
     };
   }
 
+  if (type === 'START_GIF_RELAY') {
+    const requestId = raw['requestId'];
+    const gifJobId = raw['gifJobId'];
+    const port = raw['port'];
+    const frames = raw['frames'];
+    if (
+      !isPositiveInteger(requestId) ||
+      !isPositiveInteger(gifJobId) ||
+      !isMessagePortLike(port) ||
+      !Array.isArray(frames) ||
+      frames.length === 0
+    ) {
+      return {
+        ok: false,
+        jobId,
+        code: 'INVALID_MESSAGE',
+        message: 'START_GIF_RELAY payload is missing valid requestId, gifJobId, port, or frames.',
+      };
+    }
+    const parsedFrames: GifRelayFrameDescriptor[] = [];
+    for (let i = 0; i < frames.length; i += 1) {
+      const f = frames[i];
+      if (
+        !isRecord(f) ||
+        f['frameIndex'] !== i ||
+        !isNonNegativeFinite(f['delayMs']) ||
+        !isNonNegativeFinite(f['renderElapsedMs']) ||
+        typeof f['stage'] !== 'string'
+      ) {
+        return {
+          ok: false,
+          jobId,
+          code: 'INVALID_MESSAGE',
+          message: `START_GIF_RELAY frame descriptor at index ${i} is invalid or out of order.`,
+        };
+      }
+      parsedFrames.push({
+        frameIndex: i,
+        delayMs: f['delayMs'],
+        renderElapsedMs: f['renderElapsedMs'],
+        stage: f['stage'],
+      });
+    }
+    return {
+      ok: true,
+      value: {
+        type: 'START_GIF_RELAY',
+        jobId,
+        requestId,
+        gifJobId,
+        port,
+        frames: parsedFrames,
+      },
+    };
+  }
+
+  if (type === 'RUN_VIDEO_EXPORT') {
+    const requestId = raw['requestId'];
+    const format = raw['format'];
+    const fps = raw['fps'];
+    const bitrateBps = raw['bitrateBps'];
+    const codec = raw['codec'];
+    const muxerCodec = raw['muxerCodec'];
+    const outputMimeType = raw['outputMimeType'];
+    const fallbackOpaqueHex = raw['fallbackOpaqueHex'];
+    const frames = raw['frames'];
+    if (
+      !isPositiveInteger(requestId) ||
+      (format !== 'WEBM' && format !== 'MP4') ||
+      !isPositiveFinite(fps) ||
+      !isPositiveFinite(bitrateBps) ||
+      typeof codec !== 'string' ||
+      codec.length === 0 ||
+      !isValidMuxerCodec(muxerCodec) ||
+      typeof outputMimeType !== 'string' ||
+      outputMimeType.length === 0 ||
+      typeof fallbackOpaqueHex !== 'string' ||
+      !VALID_HEX_COLOR_RE.test(fallbackOpaqueHex) ||
+      !Array.isArray(frames) ||
+      frames.length === 0
+    ) {
+      return {
+        ok: false,
+        jobId,
+        code: 'INVALID_MESSAGE',
+        message: 'RUN_VIDEO_EXPORT payload is invalid.',
+      };
+    }
+    const parsedFrames: VideoExportFrameDescriptor[] = [];
+    for (let i = 0; i < frames.length; i += 1) {
+      const f = frames[i];
+      if (
+        !isRecord(f) ||
+        f['frameIndex'] !== i ||
+        !isNonNegativeFinite(f['renderElapsedMs']) ||
+        !isNonNegativeFinite(f['timestampUs']) ||
+        !isPositiveFinite(f['durationUs']) ||
+        typeof f['stage'] !== 'string'
+      ) {
+        return {
+          ok: false,
+          jobId,
+          code: 'INVALID_MESSAGE',
+          message: `RUN_VIDEO_EXPORT frame descriptor at index ${i} is invalid or out of order.`,
+        };
+      }
+      parsedFrames.push({
+        frameIndex: i,
+        renderElapsedMs: f['renderElapsedMs'],
+        timestampUs: f['timestampUs'],
+        durationUs: f['durationUs'],
+        stage: f['stage'],
+      });
+    }
+    return {
+      ok: true,
+      value: {
+        type: 'RUN_VIDEO_EXPORT',
+        jobId,
+        requestId,
+        format,
+        fps,
+        bitrateBps,
+        codec,
+        muxerCodec,
+        outputMimeType,
+        fallbackOpaqueHex,
+        frames: parsedFrames,
+      },
+    };
+  }
+
   return {
     ok: false,
     jobId,
@@ -741,6 +957,140 @@ export function validateExportRenderWorkerResponse(
         blob,
         mimeType,
         ...(renderMs !== undefined ? { renderMs } : {}),
+      },
+    };
+  }
+
+  if (type === 'RELAY_PROGRESS') {
+    const requestId = raw['requestId'];
+    const frameIndex = raw['frameIndex'];
+    const totalFrames = raw['totalFrames'];
+    const stage = raw['stage'];
+    const encodeMs = raw['encodeMs'];
+    if (
+      !isPositiveInteger(requestId) ||
+      !isNonNegativeInteger(frameIndex) ||
+      !isPositiveInteger(totalFrames) ||
+      typeof stage !== 'string' ||
+      !isNonNegativeFinite(encodeMs)
+    ) {
+      return {
+        ok: false,
+        jobId: rawJobId,
+        code: 'INVALID_MESSAGE',
+        message: 'RELAY_PROGRESS payload is invalid.',
+      };
+    }
+    return {
+      ok: true,
+      value: {
+        type: 'RELAY_PROGRESS',
+        jobId: rawJobId,
+        requestId,
+        frameIndex,
+        totalFrames,
+        stage,
+        encodeMs,
+      },
+    };
+  }
+
+  if (type === 'RELAY_COMPLETE') {
+    const requestId = raw['requestId'];
+    const totalFrames = raw['totalFrames'];
+    const renderMs = raw['renderMs'];
+    const readbackMs = raw['readbackMs'];
+    if (
+      !isPositiveInteger(requestId) ||
+      !isPositiveInteger(totalFrames) ||
+      !isNonNegativeFinite(renderMs) ||
+      !isNonNegativeFinite(readbackMs)
+    ) {
+      return {
+        ok: false,
+        jobId: rawJobId,
+        code: 'INVALID_MESSAGE',
+        message: 'RELAY_COMPLETE payload is invalid.',
+      };
+    }
+    return {
+      ok: true,
+      value: {
+        type: 'RELAY_COMPLETE',
+        jobId: rawJobId,
+        requestId,
+        totalFrames,
+        renderMs,
+        readbackMs,
+      },
+    };
+  }
+
+  if (type === 'VIDEO_PROGRESS') {
+    const requestId = raw['requestId'];
+    const frameIndex = raw['frameIndex'];
+    const totalFrames = raw['totalFrames'];
+    const stage = raw['stage'];
+    if (
+      !isPositiveInteger(requestId) ||
+      !isNonNegativeInteger(frameIndex) ||
+      !isPositiveInteger(totalFrames) ||
+      typeof stage !== 'string'
+    ) {
+      return {
+        ok: false,
+        jobId: rawJobId,
+        code: 'INVALID_MESSAGE',
+        message: 'VIDEO_PROGRESS payload is invalid.',
+      };
+    }
+    return {
+      ok: true,
+      value: {
+        type: 'VIDEO_PROGRESS',
+        jobId: rawJobId,
+        requestId,
+        frameIndex,
+        totalFrames,
+        stage,
+      },
+    };
+  }
+
+  if (type === 'VIDEO_COMPLETE') {
+    const requestId = raw['requestId'];
+    const containerBuffer = raw['containerBuffer'];
+    const mimeType = raw['mimeType'];
+    const totalFrames = raw['totalFrames'];
+    const renderMs = raw['renderMs'];
+    const encodeMs = raw['encodeMs'];
+    if (
+      !isPositiveInteger(requestId) ||
+      !isUsableArrayBuffer(containerBuffer) ||
+      typeof mimeType !== 'string' ||
+      mimeType.length === 0 ||
+      !isPositiveInteger(totalFrames) ||
+      !isNonNegativeFinite(renderMs) ||
+      !isNonNegativeFinite(encodeMs)
+    ) {
+      return {
+        ok: false,
+        jobId: rawJobId,
+        code: 'INVALID_MESSAGE',
+        message: 'VIDEO_COMPLETE payload is invalid.',
+      };
+    }
+    return {
+      ok: true,
+      value: {
+        type: 'VIDEO_COMPLETE',
+        jobId: rawJobId,
+        requestId,
+        containerBuffer,
+        mimeType,
+        totalFrames,
+        renderMs,
+        encodeMs,
       },
     };
   }

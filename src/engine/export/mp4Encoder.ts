@@ -1,5 +1,11 @@
 import { ArrayBufferTarget, Muxer as Mp4Muxer } from 'mp4-muxer';
-import { resolveAnimationFps, throwIfAnimationExportAborted } from './animationEncoder';
+import { CANONICAL_ANIMATION_DURATION_MS } from '../../types/contracts';
+import {
+  buildAnimationFrameSchedule,
+  resolveAnimationFps,
+  throwIfAnimationExportAborted,
+} from './animationEncoder';
+import { DEFAULT_JPEG_BACKGROUND_COLOR } from './rasterEncoder';
 import { ExportError, type ExportEncoderAdapter } from './exportTypes';
 import {
   MP4_AVC_CODEC_PROFILES,
@@ -88,7 +94,14 @@ export function hasValidMp4ContainerBoxes(bytes: Uint8Array): boolean {
 export function createMp4ExportEncoder(): ExportEncoderAdapter {
   return {
     format: 'MP4',
-    async encode({ request, signal, resources, renderFrameRgba, onProgress }) {
+    async encode({
+      request,
+      signal,
+      resources,
+      renderFrameRgba,
+      runVideoWorkerExport,
+      onProgress,
+    }) {
       throwIfAnimationExportAborted(signal);
 
       if (!hasWebCodecsVideoApi()) {
@@ -127,39 +140,86 @@ export function createMp4ExportEncoder(): ExportEncoderAdapter {
         );
       }
 
-      const { buffer, mimeType } = await encodeAnimationViaWebCodecs({
-        formatLabel: 'MP4',
-        request,
-        signal,
-        resources,
-        renderFrameRgba,
-        onProgress,
-        candidate: selected.candidate,
-        encoderConfig: selected.encoderConfig,
-        createMuxer: (resolvedFps) => {
-          const target = new ArrayBufferTarget();
-          const muxer = new Mp4Muxer({
-            target,
-            fastStart: 'in-memory',
-            firstTimestampBehavior: 'strict',
-            video: {
-              codec: selected.candidate.muxerCodec,
-              width: request.widthPx,
-              height: request.heightPx,
-              frameRate: resolvedFps,
-            },
-          });
-          return {
-            addVideoChunk: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-            finalize: () => {
-              muxer.finalize();
-              return target.buffer;
-            },
-          };
-        },
-      });
+      let rawBuffer: ArrayBuffer | null = null;
+      let resolvedMime = selected.candidate.outputMimeType;
 
-      const bytes = new Uint8Array(buffer);
+      if (typeof runVideoWorkerExport === 'function' && typeof OffscreenCanvas !== 'undefined') {
+        const schedule = buildAnimationFrameSchedule(fps, CANONICAL_ANIMATION_DURATION_MS);
+        const totalFrames = schedule.length;
+        onProgress(
+          0,
+          totalFrames,
+          `Initializing MP4 worker encoder (${selected.candidate.webCodecsCodec})...`,
+        );
+        const workerOut = await runVideoWorkerExport({
+          format: 'MP4',
+          fps,
+          bitrateBps,
+          codec: selected.encoderConfig.codec,
+          muxerCodec: selected.candidate.muxerCodec,
+          outputMimeType: selected.candidate.outputMimeType,
+          fallbackOpaqueHex:
+            request.background.mode === 'solid'
+              ? request.background.hexColor
+              : DEFAULT_JPEG_BACKGROUND_COLOR,
+          frames: schedule.map((s) => ({
+            frameIndex: s.frameIndex,
+            renderElapsedMs: s.renderElapsedMs,
+            timestampUs: s.timestampUs,
+            durationUs: s.durationUs,
+            stage: s.stage,
+          })),
+          onFrameEncoded: (frameIdx, total, stage) => {
+            onProgress(
+              frameIdx + 1,
+              total,
+              `Encoded MP4 frame ${frameIdx + 1}/${total} (${stage})`,
+            );
+          },
+        });
+        if (workerOut) {
+          rawBuffer = workerOut.buffer;
+          resolvedMime = workerOut.mimeType;
+        }
+      }
+
+      if (!rawBuffer) {
+        const fallbackOut = await encodeAnimationViaWebCodecs({
+          formatLabel: 'MP4',
+          request,
+          signal,
+          resources,
+          renderFrameRgba,
+          onProgress,
+          candidate: selected.candidate,
+          encoderConfig: selected.encoderConfig,
+          createMuxer: (resolvedFps) => {
+            const target = new ArrayBufferTarget();
+            const muxer = new Mp4Muxer({
+              target,
+              fastStart: 'in-memory',
+              firstTimestampBehavior: 'strict',
+              video: {
+                codec: selected.candidate.muxerCodec,
+                width: request.widthPx,
+                height: request.heightPx,
+                frameRate: resolvedFps,
+              },
+            });
+            return {
+              addVideoChunk: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+              finalize: () => {
+                muxer.finalize();
+                return target.buffer;
+              },
+            };
+          },
+        });
+        rawBuffer = fallbackOut.buffer;
+        resolvedMime = fallbackOut.mimeType;
+      }
+
+      const bytes = new Uint8Array(rawBuffer);
       if (!hasValidMp4ContainerBoxes(bytes)) {
         throw new ExportError(
           'ENCODING_FAILED',
@@ -170,7 +230,7 @@ export function createMp4ExportEncoder(): ExportEncoderAdapter {
 
       return {
         blob: new Blob([bytes], { type: 'video/mp4' }),
-        mimeType,
+        mimeType: resolvedMime,
       };
     },
   };

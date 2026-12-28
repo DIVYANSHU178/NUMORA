@@ -13,6 +13,8 @@ import {
   ExportError,
   type ExportBackgroundConfig,
   type ExportCompositionInput,
+  type ExportGifWorkerRelayParams,
+  type ExportVideoWorkerParams,
 } from './exportTypes';
 import {
   canUseExportRenderWorker,
@@ -35,6 +37,15 @@ export interface WorkerExportSurfaceOptions {
 export interface WorkerExportSurfaceHandle {
   readonly backend: 'webgl2-worker';
   readonly renderFrameToRgba: (elapsedMs?: number) => Promise<Uint8ClampedArray>;
+  readonly renderFrameToBlob: (
+    elapsedMs: number,
+    mimeType: 'image/png' | 'image/jpeg',
+    quality?: number,
+  ) => Promise<Blob>;
+  readonly runGifRelay: (params: ExportGifWorkerRelayParams) => Promise<void>;
+  readonly runVideoExport: (
+    params: ExportVideoWorkerParams,
+  ) => Promise<{ readonly buffer: ArrayBuffer; readonly mimeType: string }>;
   readonly getStats: () => {
     readonly framesRendered: number;
     readonly totalRenderMs: number;
@@ -268,6 +279,120 @@ export async function tryAcquireExportRenderWorkerSurface(
             totalRenderMs += outcome.renderMs ?? 0;
             totalReadbackMs += outcome.readbackMs ?? 0;
             return new Uint8ClampedArray(outcome.rgbaBuffer);
+          } catch (err) {
+            dispose();
+            if (err instanceof ExportRenderWorkerError) {
+              throw new ExportError(
+                err.code === 'CANCELLED'
+                  ? 'CANCELLED'
+                  : err.code === 'CONTEXT_LOST'
+                    ? 'CONTEXT_LOST'
+                    : 'RENDER_FAILED',
+                err.message,
+              );
+            }
+            throw err;
+          }
+        },
+        async renderFrameToBlob(elapsedMs, mimeType, quality) {
+          if (signal?.aborted) {
+            dispose();
+            throw new ExportError('CANCELLED', 'Export rendering cancelled.');
+          }
+          const idx = frameIndex;
+          frameIndex += 1;
+          try {
+            const outcome = await session.renderFrame({
+              frameIndex: idx,
+              elapsedMs,
+              outputMode: 'blob',
+              mimeType,
+              ...(quality !== undefined ? { quality } : {}),
+              signal,
+            });
+            if (outcome.outputMode !== 'blob') {
+              throw new ExportError(
+                'RENDER_FAILED',
+                'Export render worker returned non-Blob output.',
+              );
+            }
+            totalRenderMs += outcome.renderMs ?? 0;
+            return outcome.blob;
+          } catch (err) {
+            dispose();
+            if (err instanceof ExportRenderWorkerError) {
+              throw new ExportError(
+                err.code === 'CANCELLED'
+                  ? 'CANCELLED'
+                  : err.code === 'CONTEXT_LOST'
+                    ? 'CONTEXT_LOST'
+                    : 'RENDER_FAILED',
+                err.message,
+              );
+            }
+            throw err;
+          }
+        },
+        async runGifRelay(params) {
+          if (signal?.aborted) {
+            try {
+              params.port.close();
+            } catch {
+              // Ignore close failure
+            }
+            dispose();
+            throw new ExportError('CANCELLED', 'Export rendering cancelled.');
+          }
+          try {
+            const result = await session.runGifRelay({
+              gifJobId: params.gifJobId,
+              port: params.port,
+              frames: params.frames,
+              signal,
+              onProgress: params.onFrameEncoded,
+            });
+            frameIndex += result.totalFrames;
+            totalRenderMs += result.renderMs;
+            totalReadbackMs += result.readbackMs;
+          } catch (err) {
+            dispose();
+            if (err instanceof ExportRenderWorkerError) {
+              throw new ExportError(
+                err.code === 'CANCELLED'
+                  ? 'CANCELLED'
+                  : err.code === 'CONTEXT_LOST'
+                    ? 'CONTEXT_LOST'
+                    : 'RENDER_FAILED',
+                err.message,
+              );
+            }
+            throw err;
+          }
+        },
+        async runVideoExport(params) {
+          if (signal?.aborted) {
+            dispose();
+            throw new ExportError('CANCELLED', 'Export rendering cancelled.');
+          }
+          try {
+            const result = await session.runVideoExport({
+              format: params.format,
+              fps: params.fps,
+              bitrateBps: params.bitrateBps,
+              codec: params.codec,
+              muxerCodec: params.muxerCodec,
+              outputMimeType: params.outputMimeType,
+              fallbackOpaqueHex: params.fallbackOpaqueHex,
+              frames: params.frames,
+              signal,
+              onProgress: params.onFrameEncoded,
+            });
+            frameIndex += result.totalFrames;
+            totalRenderMs += result.renderMs;
+            return {
+              buffer: result.containerBuffer,
+              mimeType: result.mimeType,
+            };
           } catch (err) {
             dispose();
             if (err instanceof ExportRenderWorkerError) {

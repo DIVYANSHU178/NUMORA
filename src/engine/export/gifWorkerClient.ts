@@ -6,11 +6,19 @@ import {
   type GifWorkerResponse,
 } from './gifWorkerRuntime';
 
+export type GifWorkerOutgoingMessage =
+  | GifWorkerRequest
+  | {
+      readonly type: 'ATTACH_FRAME_PORT';
+      readonly jobId: number;
+      readonly port: MessagePort;
+    };
+
 export interface GifWorkerLike {
   onmessage: ((event: MessageEvent<unknown>) => void) | null;
   onerror: ((event: ErrorEvent) => void) | null;
   onmessageerror?: ((event: MessageEvent<unknown>) => void) | null;
-  postMessage(message: GifWorkerRequest, transfer?: Transferable[]): void;
+  postMessage(message: GifWorkerOutgoingMessage, transfer?: Transferable[]): void;
   terminate(): void;
 }
 
@@ -44,6 +52,8 @@ export interface GifWorkerCompleteResult {
 
 export interface GifWorkerSession {
   readonly jobId: number;
+  /** M7C-3: transfers one end of a MessageChannel for direct worker-to-worker RGBA frame relay. */
+  attachFramePort(port: MessagePort): void;
   encodeFrame(
     frameIndex: number,
     delayMs: number,
@@ -367,6 +377,18 @@ export async function openGifWorkerSession(
 
   return {
     jobId,
+
+    attachFramePort(port) {
+      if (closed || signal.aborted) {
+        try {
+          port.close();
+        } catch {
+          // Ignore close failures
+        }
+        throw new ExportError('CANCELLED', 'Animation export cancelled.');
+      }
+      worker.postMessage({ type: 'ATTACH_FRAME_PORT', jobId, port }, [port]);
+    },
 
     async encodeFrame(frameIndex, delayMs, stage, rgba) {
       const ownedBuffer = extractTightOwnedArrayBuffer(rgba);

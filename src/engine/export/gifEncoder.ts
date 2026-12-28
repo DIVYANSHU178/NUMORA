@@ -221,7 +221,7 @@ export function createGifExportEncoder(options: GifEncoderOptions = {}): ExportE
 
   return {
     format: 'GIF',
-    async encode({ request, signal, resources, renderFrameRgba, onProgress }) {
+    async encode({ request, signal, resources, renderFrameRgba, runGifWorkerRelay, onProgress }) {
       throwIfAnimationExportAborted(signal);
 
       const maxColors = request.formatOptions?.gif?.maxColors ?? DEFAULT_GIF_MAX_COLORS;
@@ -301,36 +301,74 @@ export function createGifExportEncoder(options: GifEncoderOptions = {}): ExportE
       try {
         onProgress(0, totalFrames, `Rendering & quantizing GIF (0/${totalFrames})...`);
 
-        await streamAnimationFramesRgba({
-          schedule,
-          widthPx: request.widthPx,
-          heightPx: request.heightPx,
-          signal,
-          renderFrameRgba,
-          onFrame: async (rawRgba, sample) => {
-            throwIfAnimationExportAborted(signal);
-            await activeSession.encodeFrame(
-              sample.frameIndex,
-              sample.gifDelayMs,
-              sample.stage,
-              rawRgba,
-            );
-
-            const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-            if (
-              sample.frameIndex === 0 ||
-              sample.frameIndex === totalFrames - 1 ||
-              now - lastProgressEmitMs >= GIF_PROGRESS_THROTTLE_MS
-            ) {
-              onProgress(
-                sample.frameIndex + 1,
-                totalFrames,
-                `Encoded GIF frame ${sample.frameIndex + 1}/${totalFrames} (${sample.stage})`,
-              );
-              lastProgressEmitMs = now;
+        let relayedDirectly = false;
+        if (
+          typeof runGifWorkerRelay === 'function' &&
+          typeof MessageChannel === 'function' &&
+          !options.forceCooperativeFallback
+        ) {
+          const channel = new MessageChannel();
+          try {
+            activeSession.attachFramePort(channel.port2);
+          } catch (err) {
+            try {
+              channel.port1.close();
+            } catch {
+              // Ignore close failure
             }
-          },
-        });
+            throw err;
+          }
+          relayedDirectly = await runGifWorkerRelay({
+            gifJobId: activeSession.jobId,
+            port: channel.port1,
+            frames: schedule.map((sample) => ({
+              frameIndex: sample.frameIndex,
+              delayMs: sample.gifDelayMs,
+              renderElapsedMs: sample.renderElapsedMs,
+              stage: sample.stage,
+            })),
+            onFrameEncoded: (frameIndex, total, stage) => {
+              onProgress(
+                frameIndex + 1,
+                total,
+                `Encoded GIF frame ${frameIndex + 1}/${total} (${stage})`,
+              );
+            },
+          });
+        }
+
+        if (!relayedDirectly) {
+          await streamAnimationFramesRgba({
+            schedule,
+            widthPx: request.widthPx,
+            heightPx: request.heightPx,
+            signal,
+            renderFrameRgba,
+            onFrame: async (rawRgba, sample) => {
+              throwIfAnimationExportAborted(signal);
+              await activeSession.encodeFrame(
+                sample.frameIndex,
+                sample.gifDelayMs,
+                sample.stage,
+                rawRgba,
+              );
+
+              const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              if (
+                sample.frameIndex === 0 ||
+                sample.frameIndex === totalFrames - 1 ||
+                now - lastProgressEmitMs >= GIF_PROGRESS_THROTTLE_MS
+              ) {
+                onProgress(
+                  sample.frameIndex + 1,
+                  totalFrames,
+                  `Encoded GIF frame ${sample.frameIndex + 1}/${totalFrames} (${sample.stage})`,
+                );
+                lastProgressEmitMs = now;
+              }
+            },
+          });
+        }
 
         throwIfAnimationExportAborted(signal);
         onProgress(totalFrames, totalFrames, 'Finalizing GIF bitstream...');

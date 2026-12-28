@@ -215,14 +215,16 @@ export function uploadImageTextureToWebGL2(
 }
 
 /**
- * Shared pure WebGL2 frame draw + synchronous readPixels + Y-flip + unpremultiply helper
- * reused verbatim by both main-thread `exportRenderer.ts` and `exportRenderWorkerRuntime.ts`.
+ * Draws a single export portrait frame onto the bound WebGL2 drawing buffer WITHOUT calling
+ * `gl.readPixels()`. Reused by worker-side `OffscreenCanvas.convertToBlob()`, `new VideoFrame(canvas)`,
+ * and `renderExportWebGL2FrameToRgba()` so shader/uniform/blend logic stays single-sourced.
  */
-export function renderExportWebGL2FrameToRgba(
+export function renderExportWebGL2FrameDraw(
   gl: WebGL2RenderingContext,
   state: ExportWebGL2DrawState,
   elapsedMs: number,
-): ExportWebGL2ReadbackResult {
+  options?: { readonly clearOverrideRgba?: RGBAColorFloat | undefined },
+): number {
   const safeElapsed = clampAnimationTimeMs(elapsedMs);
   const finishingProgress = computeFinishingProgress(safeElapsed);
   const finishingIntensity = computeFinishingIntensity(safeElapsed);
@@ -232,8 +234,9 @@ export function renderExportWebGL2FrameToRgba(
       : FINISHING_SWEEP_MIN_DIAG;
 
   const drawStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const clearRgba = options?.clearOverrideRgba ?? state.clearRgba;
   gl.viewport(0, 0, state.widthPx, state.heightPx);
-  gl.clearColor(state.clearRgba.r, state.clearRgba.g, state.clearRgba.b, state.clearRgba.a);
+  gl.clearColor(clearRgba.r, clearRgba.g, clearRgba.b, clearRgba.a);
   gl.clear(gl.COLOR_BUFFER_BIT);
 
   const instanceCount = state.bufferManager.getInstanceCount();
@@ -298,6 +301,21 @@ export function renderExportWebGL2FrameToRgba(
     gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
+  const drawDoneMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  return Math.max(0, drawDoneMs - drawStartMs);
+}
+
+/**
+ * Shared pure WebGL2 frame draw + synchronous readPixels + Y-flip + unpremultiply helper
+ * reused verbatim by both main-thread `exportRenderer.ts` and `exportRenderWorkerRuntime.ts`.
+ */
+export function renderExportWebGL2FrameToRgba(
+  gl: WebGL2RenderingContext,
+  state: ExportWebGL2DrawState,
+  elapsedMs: number,
+): ExportWebGL2ReadbackResult {
+  const renderMs = renderExportWebGL2FrameDraw(gl, state, elapsedMs);
+
   const readStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const bottomToTop = new Uint8Array(state.widthPx * state.heightPx * 4);
   gl.readPixels(0, 0, state.widthPx, state.heightPx, gl.RGBA, gl.UNSIGNED_BYTE, bottomToTop);
@@ -311,7 +329,7 @@ export function renderExportWebGL2FrameToRgba(
 
   return {
     rgba,
-    renderMs: Math.max(0, readStartMs - drawStartMs),
+    renderMs,
     readbackMs: Math.max(0, doneMs - readStartMs),
   };
 }

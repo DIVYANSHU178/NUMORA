@@ -617,7 +617,14 @@ async function encodeWebmViaIsolatedMediaRecorder(options: {
 export function createWebmExportEncoder(): ExportEncoderAdapter {
   return {
     format: 'WEBM',
-    async encode({ request, signal, resources, renderFrameRgba, onProgress }) {
+    async encode({
+      request,
+      signal,
+      resources,
+      renderFrameRgba,
+      runVideoWorkerExport,
+      onProgress,
+    }) {
       throwIfAnimationExportAborted(signal);
 
       const fps = resolveAnimationFps(request);
@@ -634,39 +641,89 @@ export function createWebmExportEncoder(): ExportEncoderAdapter {
         });
 
         if (selected) {
-          const { buffer, mimeType } = await encodeAnimationViaWebCodecs({
-            formatLabel: 'WEBM',
-            request,
-            signal,
-            resources,
-            renderFrameRgba,
-            onProgress,
-            candidate: selected.candidate,
-            encoderConfig: selected.encoderConfig,
-            createMuxer: (resolvedFps) => {
-              const target = new ArrayBufferTarget();
-              const muxer = new WebmMuxer({
-                target,
-                type: 'webm',
-                firstTimestampBehavior: 'strict',
-                video: {
-                  codec: selected.candidate.muxerCodec,
-                  width: request.widthPx,
-                  height: request.heightPx,
-                  frameRate: resolvedFps,
-                },
-              });
-              return {
-                addVideoChunk: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
-                finalize: () => {
-                  muxer.finalize();
-                  return target.buffer;
-                },
-              };
-            },
-          });
+          let rawBuffer: ArrayBuffer | null = null;
+          let resolvedMime = selected.candidate.outputMimeType;
 
-          const rawHeaderView = new Uint8Array(buffer);
+          if (
+            typeof runVideoWorkerExport === 'function' &&
+            typeof OffscreenCanvas !== 'undefined'
+          ) {
+            const schedule = buildAnimationFrameSchedule(fps, CANONICAL_ANIMATION_DURATION_MS);
+            const totalFrames = schedule.length;
+            onProgress(
+              0,
+              totalFrames,
+              `Initializing WEBM worker encoder (${selected.candidate.webCodecsCodec})...`,
+            );
+            const workerOut = await runVideoWorkerExport({
+              format: 'WEBM',
+              fps,
+              bitrateBps,
+              codec: selected.encoderConfig.codec,
+              muxerCodec: selected.candidate.muxerCodec,
+              outputMimeType: selected.candidate.outputMimeType,
+              fallbackOpaqueHex:
+                request.background.mode === 'solid'
+                  ? request.background.hexColor
+                  : DEFAULT_JPEG_BACKGROUND_COLOR,
+              frames: schedule.map((s) => ({
+                frameIndex: s.frameIndex,
+                renderElapsedMs: s.renderElapsedMs,
+                timestampUs: s.timestampUs,
+                durationUs: s.durationUs,
+                stage: s.stage,
+              })),
+              onFrameEncoded: (frameIdx, total, stage) => {
+                onProgress(
+                  frameIdx + 1,
+                  total,
+                  `Encoded WEBM frame ${frameIdx + 1}/${total} (${stage})`,
+                );
+              },
+            });
+            if (workerOut) {
+              rawBuffer = workerOut.buffer;
+              resolvedMime = workerOut.mimeType;
+            }
+          }
+
+          if (!rawBuffer) {
+            const fallbackOut = await encodeAnimationViaWebCodecs({
+              formatLabel: 'WEBM',
+              request,
+              signal,
+              resources,
+              renderFrameRgba,
+              onProgress,
+              candidate: selected.candidate,
+              encoderConfig: selected.encoderConfig,
+              createMuxer: (resolvedFps) => {
+                const target = new ArrayBufferTarget();
+                const muxer = new WebmMuxer({
+                  target,
+                  type: 'webm',
+                  firstTimestampBehavior: 'strict',
+                  video: {
+                    codec: selected.candidate.muxerCodec,
+                    width: request.widthPx,
+                    height: request.heightPx,
+                    frameRate: resolvedFps,
+                  },
+                });
+                return {
+                  addVideoChunk: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+                  finalize: () => {
+                    muxer.finalize();
+                    return target.buffer;
+                  },
+                };
+              },
+            });
+            rawBuffer = fallbackOut.buffer;
+            resolvedMime = fallbackOut.mimeType;
+          }
+
+          const rawHeaderView = new Uint8Array(rawBuffer);
           const correctedBytes = patchWebmSegmentDurationMs(
             rawHeaderView,
             CANONICAL_ANIMATION_DURATION_MS,
@@ -675,8 +732,8 @@ export function createWebmExportEncoder(): ExportEncoderAdapter {
           stableBytes.set(correctedBytes);
 
           return {
-            blob: new Blob([stableBytes], { type: mimeType }),
-            mimeType,
+            blob: new Blob([stableBytes], { type: resolvedMime }),
+            mimeType: resolvedMime,
           };
         }
       }

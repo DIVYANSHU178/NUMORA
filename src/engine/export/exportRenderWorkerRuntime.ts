@@ -9,12 +9,14 @@ import { GPUInstanceBufferManager } from '../renderer/gpuInstanceBuffer';
 import { createPortraitShaderProgram, type CompiledPortraitProgram } from '../renderer/shaders';
 import {
   computeExportViewportTransform,
+  renderExportWebGL2FrameDraw,
   renderExportWebGL2FrameToRgba,
   resolveExportClearRgba,
   uploadAtlasTextureToWebGL2,
   uploadImageTextureToWebGL2,
   type ExportWebGL2DrawState,
 } from './exportWebglDraw';
+import { parseHexBackgroundColor } from '../renderer/rendererTypes';
 import {
   validateExportRenderWorkerRequest,
   type ExportRenderCapabilitiesInfo,
@@ -29,6 +31,9 @@ export interface ExportOffscreenCanvasLike {
   width: number;
   height: number;
   getContext(contextId: 'webgl2', options?: WebGLContextAttributes): ExportWebGL2ContextLike | null;
+  convertToBlob?:
+    | ((options?: { readonly type?: string; readonly quality?: number }) => Promise<Blob>)
+    | undefined;
   addEventListener?: ((type: string, listener: (event: Event) => void) => void) | undefined;
   removeEventListener?: ((type: string, listener: (event: Event) => void) => void) | undefined;
 }
@@ -73,6 +78,8 @@ interface OwnedGpuResources {
   fullGl: WebGL2RenderingContext | null;
   contextLostListener: ((event: Event) => void) | null;
   bitmaps: ImageBitmap[];
+  activeRelayPort: MessagePort | null;
+  activeVideoEncoder: VideoEncoder | null;
   programState: CompiledPortraitProgram | null;
   residualProgram: CompiledResidualProgram | null;
   bufferManager: GPUInstanceBufferManager | null;
@@ -118,7 +125,39 @@ function closeOwnedBitmaps(bitmaps: ImageBitmap[]): void {
   }
 }
 
+function closeRelayPort(resources: OwnedGpuResources): void {
+  const port = resources.activeRelayPort;
+  if (!port) {
+    return;
+  }
+  resources.activeRelayPort = null;
+  try {
+    port.onmessage = null;
+    port.onmessageerror = null;
+    port.close();
+  } catch {
+    // Ignore close errors during teardown
+  }
+}
+
+function closeVideoEncoder(resources: OwnedGpuResources): void {
+  const enc = resources.activeVideoEncoder;
+  if (!enc) {
+    return;
+  }
+  resources.activeVideoEncoder = null;
+  try {
+    if (enc.state !== 'closed') {
+      enc.close();
+    }
+  } catch {
+    // Ignore close errors during teardown
+  }
+}
+
 function releaseOwnedSurface(resources: OwnedGpuResources): void {
+  closeRelayPort(resources);
+  closeVideoEncoder(resources);
   const {
     canvas,
     gl,
@@ -350,6 +389,7 @@ export function createExportRenderWorkerRuntime(
   let state: ExportRenderWorkerLifecycleState = 'IDLE';
   let activeJobId: number | null = null;
   let expectedFrameIndex = 0;
+  let asyncOperationActive = false;
   let terminalDisposed = false;
   const cancelledJobIds = new Set<number>();
 
@@ -359,6 +399,8 @@ export function createExportRenderWorkerRuntime(
     fullGl: null,
     contextLostListener: null,
     bitmaps: [],
+    activeRelayPort: null,
+    activeVideoEncoder: null,
     programState: null,
     residualProgram: null,
     bufferManager: null,
@@ -623,6 +665,469 @@ export function createExportRenderWorkerRuntime(
         return;
       }
 
+      if (req.type === 'START_GIF_RELAY') {
+        const closeIncomingPort = (): void => {
+          try {
+            req.port.onmessage = null;
+            req.port.onmessageerror = null;
+            req.port.close();
+          } catch {
+            // Ignore close failures
+          }
+        };
+        if (activeJobId !== req.jobId) {
+          closeIncomingPort();
+          emitError(
+            req.jobId,
+            'INVALID_JOB',
+            `START_GIF_RELAY jobId ${req.jobId} does not match active jobId ${String(activeJobId)}.`,
+            req.requestId,
+          );
+          return;
+        }
+        if (state !== 'READY' || asyncOperationActive) {
+          closeIncomingPort();
+          emitError(
+            req.jobId,
+            'INVALID_MESSAGE',
+            `Cannot start GIF relay while worker is in state "${state}" (busy=${asyncOperationActive}).`,
+            req.requestId,
+          );
+          return;
+        }
+        if (expectedFrameIndex !== 0) {
+          closeIncomingPort();
+          failJob(
+            req.jobId,
+            'INVALID_MESSAGE',
+            `START_GIF_RELAY must start at frame 0 (expected ${expectedFrameIndex}).`,
+            req.requestId,
+          );
+          return;
+        }
+
+        asyncOperationActive = true;
+        owned.activeRelayPort = req.port;
+        const jobId = req.jobId;
+        const requestId = req.requestId;
+        const gifJobId = req.gifJobId;
+        const frames = req.frames;
+        const totalFrames = frames.length;
+        const port = req.port;
+        const RELAY_PROGRESS_THROTTLE_MS = 40;
+
+        void (async () => {
+          let totalRenderMs = 0;
+          let totalReadbackMs = 0;
+          let lastProgressEmitMs = 0;
+          try {
+            for (let i = 0; i < totalFrames; i += 1) {
+              if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+                return;
+              }
+              const desc = frames[i]!;
+              let rgbaBuffer: ArrayBuffer;
+              let renderMs = 0;
+              let readbackMs = 0;
+
+              if (deps.mockRenderFrame && !owned.fullGl) {
+                const mockOut = deps.mockRenderFrame(desc.frameIndex, desc.renderElapsedMs);
+                rgbaBuffer = mockOut.rgbaBuffer;
+                renderMs = mockOut.renderMs ?? 0;
+                readbackMs = mockOut.readbackMs ?? 0;
+              } else {
+                const gl = owned.fullGl;
+                const drawState = owned.drawState;
+                if (!gl || !drawState) {
+                  throw new Error('Export WebGL2 draw pipeline is not initialized.');
+                }
+                if (gl.isContextLost()) {
+                  throw new Error('Export OffscreenCanvas WebGL2 context lost during GIF relay.');
+                }
+                const rendered = renderExportWebGL2FrameToRgba(gl, drawState, desc.renderElapsedMs);
+                rgbaBuffer = rendered.rgba.buffer as ArrayBuffer;
+                renderMs = rendered.renderMs;
+                readbackMs = rendered.readbackMs;
+              }
+
+              totalRenderMs += renderMs;
+              totalReadbackMs += readbackMs;
+              expectedFrameIndex = i + 1;
+
+              // Strictly in-flight = 1: wait for gifEncoder.worker acknowledgement over MessagePort
+              const ack = await new Promise<{ readonly encodeMs: number }>((resolve, reject) => {
+                let settled = false;
+                const onMessage = (ev: MessageEvent<unknown>): void => {
+                  if (settled) return;
+                  const data = ev.data as {
+                    type?: unknown;
+                    jobId?: unknown;
+                    frameIndex?: unknown;
+                    encodeMs?: unknown;
+                    message?: unknown;
+                  } | null;
+                  if (!data || typeof data !== 'object' || data.jobId !== gifJobId) {
+                    return;
+                  }
+                  if (data.type === 'ERROR') {
+                    settled = true;
+                    reject(
+                      new Error(
+                        typeof data.message === 'string'
+                          ? data.message
+                          : 'GIF encoder worker reported an error over relay port.',
+                      ),
+                    );
+                    return;
+                  }
+                  if (data.type === 'FRAME_ENCODED') {
+                    if (data.frameIndex !== desc.frameIndex) {
+                      settled = true;
+                      reject(
+                        new Error(
+                          `GIF relay out-of-order ACK ${String(data.frameIndex)} (expected ${desc.frameIndex}).`,
+                        ),
+                      );
+                      return;
+                    }
+                    settled = true;
+                    resolve({
+                      encodeMs:
+                        typeof data.encodeMs === 'number' && Number.isFinite(data.encodeMs)
+                          ? data.encodeMs
+                          : 0,
+                    });
+                  }
+                };
+                const onMessageError = (): void => {
+                  if (settled) return;
+                  settled = true;
+                  reject(new Error('GIF relay port failed to deserialize acknowledgement.'));
+                };
+                port.onmessage = onMessage;
+                port.onmessageerror = onMessageError;
+                try {
+                  port.postMessage(
+                    {
+                      type: 'ENCODE_FRAME',
+                      jobId: gifJobId,
+                      frameIndex: desc.frameIndex,
+                      delayMs: desc.delayMs,
+                      stage: desc.stage,
+                      rgbaBuffer,
+                    },
+                    [rgbaBuffer],
+                  );
+                } catch (err) {
+                  settled = true;
+                  reject(err);
+                }
+              });
+
+              if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+                return;
+              }
+
+              const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              if (
+                i === 0 ||
+                i === totalFrames - 1 ||
+                now - lastProgressEmitMs >= RELAY_PROGRESS_THROTTLE_MS
+              ) {
+                safeEmit({
+                  type: 'RELAY_PROGRESS',
+                  jobId,
+                  requestId,
+                  frameIndex: desc.frameIndex,
+                  totalFrames,
+                  stage: desc.stage,
+                  encodeMs: ack.encodeMs,
+                });
+                lastProgressEmitMs = now;
+              }
+            }
+
+            closeRelayPort(owned);
+            asyncOperationActive = false;
+            safeEmit({
+              type: 'RELAY_COMPLETE',
+              jobId,
+              requestId,
+              totalFrames,
+              renderMs: totalRenderMs,
+              readbackMs: totalReadbackMs,
+            });
+          } catch (err) {
+            asyncOperationActive = false;
+            if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+              closeRelayPort(owned);
+              return;
+            }
+            const msg = err instanceof Error ? err.message : 'GIF worker relay failed.';
+            const isLost = msg.toLowerCase().includes('context lost');
+            failJob(jobId, isLost ? 'CONTEXT_LOST' : 'RENDER_FAILED', msg, requestId);
+          }
+        })();
+        return;
+      }
+
+      if (req.type === 'RUN_VIDEO_EXPORT') {
+        if (activeJobId !== req.jobId) {
+          emitError(
+            req.jobId,
+            'INVALID_JOB',
+            `RUN_VIDEO_EXPORT jobId ${req.jobId} does not match active jobId ${String(activeJobId)}.`,
+            req.requestId,
+          );
+          return;
+        }
+        if (state !== 'READY' || asyncOperationActive) {
+          emitError(
+            req.jobId,
+            'INVALID_MESSAGE',
+            `Cannot start video export while worker is in state "${state}" (busy=${asyncOperationActive}).`,
+            req.requestId,
+          );
+          return;
+        }
+        const gl = owned.fullGl;
+        const drawState = owned.drawState;
+        const canvas = owned.canvas;
+        if (
+          !gl ||
+          !drawState ||
+          !canvas ||
+          typeof OffscreenCanvas === 'undefined' ||
+          !(canvas instanceof OffscreenCanvas) ||
+          typeof VideoEncoder !== 'function' ||
+          typeof VideoFrame !== 'function'
+        ) {
+          emitError(
+            req.jobId,
+            'RENDER_FAILED',
+            'Worker WebCodecs video encoding APIs are unavailable.',
+            req.requestId,
+          );
+          return;
+        }
+
+        asyncOperationActive = true;
+        const jobId = req.jobId;
+        const requestId = req.requestId;
+        const frames = req.frames;
+        const totalFrames = frames.length;
+        const keyFrameInterval = Math.max(1, Math.round(req.fps));
+        const MAX_ENCODE_QUEUE = 4;
+        const clearOverrideRgba =
+          drawState.clearRgba.a < 1 ? parseHexBackgroundColor(req.fallbackOpaqueHex) : undefined;
+
+        void (async () => {
+          let totalRenderMs = 0;
+          const encodeStartedMs =
+            typeof performance !== 'undefined' ? performance.now() : Date.now();
+          let encoderFailure: Error | null = null;
+          let lastProgressEmitMs = 0;
+
+          try {
+            let addVideoChunk: (chunk: EncodedVideoChunk, meta?: EncodedVideoChunkMetadata) => void;
+            let finalizeMuxer: () => ArrayBuffer;
+
+            if (req.format === 'WEBM') {
+              const { ArrayBufferTarget, Muxer } = await import('webm-muxer');
+              const target = new ArrayBufferTarget();
+              const muxer = new Muxer({
+                target,
+                type: 'webm',
+                firstTimestampBehavior: 'strict',
+                video: {
+                  codec: req.muxerCodec === 'V_VP8' ? 'V_VP8' : 'V_VP9',
+                  width: drawState.widthPx,
+                  height: drawState.heightPx,
+                  frameRate: req.fps,
+                },
+              });
+              addVideoChunk = (chunk, meta) => muxer.addVideoChunk(chunk, meta);
+              finalizeMuxer = () => {
+                muxer.finalize();
+                return target.buffer;
+              };
+            } else {
+              const { ArrayBufferTarget, Muxer } = await import('mp4-muxer');
+              const target = new ArrayBufferTarget();
+              const muxer = new Muxer({
+                target,
+                fastStart: 'in-memory',
+                firstTimestampBehavior: 'strict',
+                video: {
+                  codec: 'avc',
+                  width: drawState.widthPx,
+                  height: drawState.heightPx,
+                  frameRate: req.fps,
+                },
+              });
+              addVideoChunk = (chunk, meta) => muxer.addVideoChunk(chunk, meta);
+              finalizeMuxer = () => {
+                muxer.finalize();
+                return target.buffer;
+              };
+            }
+
+            if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+              return;
+            }
+
+            const encoder = new VideoEncoder({
+              output: (chunk, meta) => {
+                try {
+                  addVideoChunk(chunk, meta);
+                } catch (err) {
+                  encoderFailure = err instanceof Error ? err : new Error(String(err));
+                }
+              },
+              error: (err) => {
+                encoderFailure = err instanceof Error ? err : new Error(String(err));
+              },
+            });
+            owned.activeVideoEncoder = encoder;
+
+            encoder.configure({
+              codec: req.codec,
+              width: drawState.widthPx,
+              height: drawState.heightPx,
+              bitrate: req.bitrateBps,
+              framerate: req.fps,
+              latencyMode: 'quality',
+            });
+
+            const waitForQueue = async (): Promise<void> => {
+              while (encoder.encodeQueueSize >= MAX_ENCODE_QUEUE) {
+                if (
+                  terminalDisposed ||
+                  cancelledJobIds.has(jobId) ||
+                  state !== 'READY' ||
+                  encoderFailure ||
+                  encoder.state === 'closed'
+                ) {
+                  return;
+                }
+                await new Promise<void>((resolve) => {
+                  let done = false;
+                  const finish = (): void => {
+                    if (done) return;
+                    done = true;
+                    encoder.removeEventListener?.('dequeue', onDequeue);
+                    clearTimeout(tid);
+                    resolve();
+                  };
+                  const onDequeue = (): void => {
+                    if (encoder.encodeQueueSize < MAX_ENCODE_QUEUE) finish();
+                  };
+                  encoder.addEventListener?.('dequeue', onDequeue);
+                  const tid = setTimeout(finish, 32);
+                });
+              }
+            };
+
+            for (let i = 0; i < totalFrames; i += 1) {
+              if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+                return;
+              }
+              if (encoderFailure) {
+                throw encoderFailure;
+              }
+              if (gl.isContextLost()) {
+                throw new Error('Export OffscreenCanvas WebGL2 context lost during video export.');
+              }
+              await waitForQueue();
+              if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+                return;
+              }
+              if (encoderFailure) {
+                throw encoderFailure;
+              }
+
+              const desc = frames[i]!;
+              totalRenderMs += renderExportWebGL2FrameDraw(gl, drawState, desc.renderElapsedMs, {
+                clearOverrideRgba,
+              });
+              expectedFrameIndex = i + 1;
+
+              const videoFrame = new VideoFrame(canvas, {
+                timestamp: desc.timestampUs,
+                duration: desc.durationUs,
+              });
+              try {
+                const isKeyFrame = i === 0 || i % keyFrameInterval === 0;
+                encoder.encode(videoFrame, { keyFrame: isKeyFrame });
+              } finally {
+                videoFrame.close();
+              }
+
+              const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              if (i === 0 || i === totalFrames - 1 || now - lastProgressEmitMs >= 40) {
+                safeEmit({
+                  type: 'VIDEO_PROGRESS',
+                  jobId,
+                  requestId,
+                  frameIndex: desc.frameIndex,
+                  totalFrames,
+                  stage: desc.stage,
+                });
+                lastProgressEmitMs = now;
+              }
+            }
+
+            if (encoderFailure) {
+              throw encoderFailure;
+            }
+            await encoder.flush();
+            if (encoderFailure) {
+              throw encoderFailure;
+            }
+            closeVideoEncoder(owned);
+
+            if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+              return;
+            }
+
+            const containerBuffer = finalizeMuxer();
+            if (!(containerBuffer instanceof ArrayBuffer) || containerBuffer.byteLength === 0) {
+              throw new Error(`${req.format} muxer produced an empty container buffer.`);
+            }
+            const encodeMs = Math.max(
+              0,
+              (typeof performance !== 'undefined' ? performance.now() : Date.now()) -
+                encodeStartedMs,
+            );
+            asyncOperationActive = false;
+            safeEmit(
+              {
+                type: 'VIDEO_COMPLETE',
+                jobId,
+                requestId,
+                containerBuffer,
+                mimeType: req.outputMimeType,
+                totalFrames,
+                renderMs: totalRenderMs,
+                encodeMs,
+              },
+              [containerBuffer],
+            );
+          } catch (err) {
+            closeVideoEncoder(owned);
+            asyncOperationActive = false;
+            if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+              return;
+            }
+            const msg =
+              err instanceof Error ? err.message : `${req.format} worker encoding failed.`;
+            const isLost = msg.toLowerCase().includes('context lost');
+            failJob(jobId, isLost ? 'CONTEXT_LOST' : 'RENDER_FAILED', msg, requestId);
+          }
+        })();
+        return;
+      }
+
       // req.type === 'RENDER_FRAME'
       if (activeJobId !== req.jobId) {
         emitError(
@@ -633,11 +1138,11 @@ export function createExportRenderWorkerRuntime(
         );
         return;
       }
-      if (state !== 'READY') {
+      if (state !== 'READY' || asyncOperationActive) {
         emitError(
           req.jobId,
           'INVALID_MESSAGE',
-          `Cannot render frame while export render worker is in state "${state}".`,
+          `Cannot render frame while export render worker is in state "${state}" (busy=${asyncOperationActive}).`,
           req.requestId,
         );
         return;
@@ -652,12 +1157,108 @@ export function createExportRenderWorkerRuntime(
         return;
       }
       if (req.outputMode === 'blob') {
-        emitError(
-          req.jobId,
-          'RENDER_FAILED',
-          'Direct blob encoding inside the export render worker is deferred to M7C-3.',
-          req.requestId,
-        );
+        const canvas = owned.canvas;
+        const mimeType = req.mimeType ?? 'image/png';
+        if (!canvas || typeof canvas.convertToBlob !== 'function') {
+          emitError(
+            req.jobId,
+            'RENDER_FAILED',
+            'OffscreenCanvas.convertToBlob() is unavailable in this worker environment.',
+            req.requestId,
+          );
+          return;
+        }
+        const gl = owned.fullGl;
+        const drawState = owned.drawState;
+        let renderMs = 0;
+        if (gl && drawState) {
+          if (gl.isContextLost()) {
+            failJob(
+              req.jobId,
+              'CONTEXT_LOST',
+              'Export OffscreenCanvas WebGL2 context was lost prior to Blob render.',
+              req.requestId,
+            );
+            return;
+          }
+          try {
+            renderMs = renderExportWebGL2FrameDraw(gl, drawState, req.elapsedMs);
+          } catch (err) {
+            failJob(
+              req.jobId,
+              'RENDER_FAILED',
+              err instanceof Error ? err.message : 'Export render worker draw failed.',
+              req.requestId,
+            );
+            return;
+          }
+        } else if (!deps.mockRenderFrame) {
+          failJob(
+            req.jobId,
+            'RENDER_FAILED',
+            'Export WebGL2 draw pipeline is not initialized.',
+            req.requestId,
+          );
+          return;
+        }
+
+        asyncOperationActive = true;
+        expectedFrameIndex += 1;
+        const jobId = req.jobId;
+        const requestId = req.requestId;
+        const frameIndex = req.frameIndex;
+        const blobOptions: { type: string; quality?: number } =
+          mimeType === 'image/jpeg' && req.quality !== undefined
+            ? { type: mimeType, quality: req.quality }
+            : { type: mimeType };
+
+        void canvas
+          .convertToBlob(blobOptions)
+          .then((blob) => {
+            asyncOperationActive = false;
+            if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+              return;
+            }
+            if (!(blob instanceof Blob) || blob.size <= 0) {
+              failJob(
+                jobId,
+                'RENDER_FAILED',
+                'OffscreenCanvas.convertToBlob() returned an empty or invalid Blob.',
+                requestId,
+              );
+              return;
+            }
+            if (blob.type !== mimeType) {
+              failJob(
+                jobId,
+                'RENDER_FAILED',
+                `OffscreenCanvas.convertToBlob() returned incompatible MIME "${blob.type}" (expected "${mimeType}").`,
+                requestId,
+              );
+              return;
+            }
+            safeEmit({
+              type: 'FRAME_BLOB',
+              jobId,
+              requestId,
+              frameIndex,
+              blob,
+              mimeType,
+              renderMs,
+            });
+          })
+          .catch((err: unknown) => {
+            asyncOperationActive = false;
+            if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+              return;
+            }
+            failJob(
+              jobId,
+              'RENDER_FAILED',
+              err instanceof Error ? err.message : 'OffscreenCanvas.convertToBlob() failed.',
+              requestId,
+            );
+          });
         return;
       }
 

@@ -390,7 +390,7 @@ describe('M7C-1/M7C-2 Export Render Worker Runtime Lifecycle', () => {
       },
     });
 
-    // Direct blob encoding remains explicitly deferred to M7C-3
+    // Direct blob encoding is now implemented in M7C-3; without convertToBlob on mock canvas, reports clean error
     runtime.handleMessage({
       type: 'RENDER_FRAME',
       jobId: 7,
@@ -406,7 +406,7 @@ describe('M7C-1/M7C-2 Export Render Worker Runtime Lifecycle', () => {
       requestId: 1,
       code: 'RENDER_FAILED',
     });
-    expect((responses.at(-1) as { message: string }).message).toContain('M7C-3');
+    expect((responses.at(-1) as { message: string }).message).toContain('convertToBlob');
 
     // Sequential RGBA frames transfer ownership cleanly
     runtime.handleMessage({
