@@ -8,6 +8,11 @@ import { isMimeCompatibleWithFormat, sanitizeDownloadFilename } from './exportDo
 import { createJpegExportEncoder } from './jpegEncoder';
 import { createPngExportEncoder } from './pngEncoder';
 import { createIsolatedExportSurface, type IsolatedExportSurfaceResult } from './exportRenderer';
+import {
+  tryAcquireExportRenderWorkerSurface,
+  type WorkerExportSurfaceHandle,
+} from './exportRenderWorkerAdapter';
+import type { ExportRenderWorkerClientOptions } from './exportRenderWorkerClient';
 import { ExportResourceRegistry } from './exportResources';
 import {
   ExportError,
@@ -28,6 +33,10 @@ export interface ExportCoordinatorOptions {
   readonly capabilityEnvironment?: CapabilityProbeEnvironment | undefined;
   readonly forceRendererBackend?: 'webgl2' | 'canvas2d' | undefined;
   readonly preferOffscreen?: boolean | undefined;
+  /** Prefer isolated OffscreenCanvas WebGL2 render worker for raster/animation exports (default true). */
+  readonly preferRenderWorker?: boolean | undefined;
+  /** Optional worker client dependency injection for deterministic testing. */
+  readonly renderWorkerClient?: ExportRenderWorkerClientOptions | undefined;
 }
 
 export interface ExportCoordinator {
@@ -326,10 +335,34 @@ export function createExportCoordinator(options: ExportCoordinatorOptions = {}):
           )
         : compositionInput;
 
-      let surfaceHandle: IsolatedExportSurfaceResult | null = null;
-      const ensureSurface = async (): Promise<IsolatedExportSurfaceResult> => {
+      type ActiveExportSurface = IsolatedExportSurfaceResult | WorkerExportSurfaceHandle;
+      let surfaceHandle: ActiveExportSurface | null = null;
+      const shouldTryRenderWorker =
+        options.preferRenderWorker !== false &&
+        options.preferOffscreen !== false &&
+        options.forceRendererBackend !== 'canvas2d';
+
+      const ensureSurface = async (): Promise<ActiveExportSurface> => {
         if (surfaceHandle) {
           return surfaceHandle;
+        }
+        if (shouldTryRenderWorker) {
+          const workerAttempt = await tryAcquireExportRenderWorkerSurface(
+            resolvedCompositionInput,
+            {
+              widthPx: validated.geometry.widthPx,
+              heightPx: validated.geometry.heightPx,
+              background: validated.request.background,
+              signal: abortController.signal,
+              resourceRegistry: registry,
+              workerClient: options.renderWorkerClient,
+            },
+          );
+          assertCurrent();
+          if (workerAttempt.ok) {
+            surfaceHandle = workerAttempt.surface;
+            return surfaceHandle;
+          }
         }
         surfaceHandle = await createIsolatedExportSurface(resolvedCompositionInput, {
           widthPx: validated.geometry.widthPx,

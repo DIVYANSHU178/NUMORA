@@ -1,12 +1,12 @@
 import { CANONICAL_ANIMATION_DURATION_MS } from '../../types/contracts';
 import {
-  FINISHING_SWEEP_AMPLITUDE,
-  FINISHING_SWEEP_MIN_DIAG,
-  FINISHING_SWEEP_SIGMA,
-  clampAnimationTimeMs,
   computeFinishingIntensity,
   computeFinishingProgress,
   computeFinishingSweepOffset,
+  FINISHING_SWEEP_MIN_DIAG,
+  FINISHING_SWEEP_SIGMA,
+  FINISHING_SWEEP_AMPLITUDE,
+  clampAnimationTimeMs,
 } from '../animation/animationTimeline';
 import { evaluateParticleStateAtTime } from '../animation/particleAnimation';
 import {
@@ -34,14 +34,8 @@ import {
   measureGlyphCanvasDrawMetrics,
 } from '../renderer/canvas2dGlyphMetrics';
 import { buildContractCBuffer, type BuiltContractCBuffer } from '../renderer/contractC';
-import { computePortraitViewportTransform } from '../renderer/coordinates';
 import { GPUInstanceBufferManager } from '../renderer/gpuInstanceBuffer';
-import {
-  DEFAULT_PORTRAIT_CAMERA,
-  parseHexBackgroundColor,
-  type PortraitViewportTransform,
-  type RGBAColorFloat,
-} from '../renderer/rendererTypes';
+import { type PortraitViewportTransform } from '../renderer/rendererTypes';
 import { createPortraitShaderProgram, type CompiledPortraitProgram } from '../renderer/shaders';
 import {
   prepareCroppedSourceTexture,
@@ -54,6 +48,17 @@ import {
   type BuiltGlyphAtlas,
 } from '../typography/glyphAtlas';
 import { ExportResourceRegistry } from './exportResources';
+import {
+  computeExportViewportTransform,
+  flipRgbaRowsVertical,
+  renderExportWebGL2FrameToRgba,
+  resolveExportClearRgba,
+  unpremultiplyRgbaInPlace,
+  uploadAtlasTextureToWebGL2,
+  uploadImageTextureToWebGL2,
+} from './exportWebglDraw';
+
+export { computeExportViewportTransform, flipRgbaRowsVertical, unpremultiplyRgbaInPlace };
 import {
   ExportError,
   type ExportBackgroundConfig,
@@ -86,90 +91,6 @@ export interface IsolatedExportSurfaceResult {
     readonly contextLost: boolean;
   };
   readonly dispose: () => void;
-}
-
-/**
- * Vertically flips an uncompressed RGBA buffer from bottom-to-top WebGL order
- * into standard top-to-bottom raster scanline order without mutating input.
- */
-export function flipRgbaRowsVertical(
-  bottomToTop: Uint8Array | Uint8ClampedArray,
-  widthPx: number,
-  heightPx: number,
-): Uint8ClampedArray {
-  const rowStride = widthPx * 4;
-  const expectedBytes = rowStride * heightPx;
-  if (bottomToTop.byteLength !== expectedBytes) {
-    throw new ExportError(
-      'RENDER_FAILED',
-      `RGBA buffer size mismatch: expected ${expectedBytes} bytes, got ${bottomToTop.byteLength}.`,
-    );
-  }
-  const topToBottom = new Uint8ClampedArray(expectedBytes);
-  for (let y = 0; y < heightPx; y += 1) {
-    const srcOffset = (heightPx - 1 - y) * rowStride;
-    const dstOffset = y * rowStride;
-    topToBottom.set(bottomToTop.subarray(srcOffset, srcOffset + rowStride), dstOffset);
-  }
-  return topToBottom;
-}
-
-/**
- * Converts premultiplied WebGL RGBA channels back to straight RGBA cleanly in place.
- * Fully opaque pixels (alpha === 255) remain identical; zero-alpha pixels are zeroed.
- */
-export function unpremultiplyRgbaInPlace(rgba: Uint8ClampedArray): void {
-  for (let i = 0; i < rgba.length; i += 4) {
-    const alphaByte = rgba[i + 3] ?? 0;
-    if (alphaByte === 0) {
-      rgba[i] = 0;
-      rgba[i + 1] = 0;
-      rgba[i + 2] = 0;
-      continue;
-    }
-    if (alphaByte === 255) {
-      continue;
-    }
-    const invAlpha = 255 / alphaByte;
-    rgba[i] = Math.min(255, Math.round((rgba[i] ?? 0) * invAlpha));
-    rgba[i + 1] = Math.min(255, Math.round((rgba[i + 1] ?? 0) * invAlpha));
-    rgba[i + 2] = Math.min(255, Math.round((rgba[i + 2] ?? 0) * invAlpha));
-  }
-}
-
-/**
- * Computes canonical export viewport transform using `fitCoverage = 1.0`
- * and zero studio camera pan/zoom distortion.
- */
-export function computeExportViewportTransform(input: {
-  readonly widthNorm: number;
-  readonly heightNorm: number;
-  readonly widthPx: number;
-  readonly heightPx: number;
-  readonly atlasCellSizePx?: number | undefined;
-  readonly maxGlyphSizeNorm?: number | undefined;
-  readonly maxViewportDims?: readonly [number, number] | undefined;
-}): PortraitViewportTransform {
-  return computePortraitViewportTransform({
-    widthNorm: input.widthNorm,
-    heightNorm: input.heightNorm,
-    cssWidthPx: input.widthPx,
-    cssHeightPx: input.heightPx,
-    rawDevicePixelRatio: 1,
-    qualityTier: 'HIGH',
-    fitCoverage: 1,
-    camera: DEFAULT_PORTRAIT_CAMERA,
-    atlasCellSizePx: input.atlasCellSizePx ?? 96,
-    maxGlyphSizeNorm: input.maxGlyphSizeNorm ?? 0.026,
-    maxViewportDims: input.maxViewportDims,
-  });
-}
-
-function resolveClearRgba(background: ExportBackgroundConfig): RGBAColorFloat {
-  if (background.mode === 'transparent') {
-    return { r: 0, g: 0, b: 0, a: 0 };
-  }
-  return parseHexBackgroundColor(background.hexColor);
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
@@ -241,46 +162,8 @@ function uploadExportAtlasTexture(
   builtAtlas: BuiltGlyphAtlas,
   tracker: ExportResourceTracker,
 ): WebGLTexture {
-  const tex = gl.createTexture();
-  if (!tex) {
-    throw new ExportError(
-      'CONTEXT_INITIALIZATION_FAILED',
-      'Failed to allocate export WebGL texture.',
-    );
-  }
+  const tex = uploadAtlasTextureToWebGL2(gl, builtAtlas.atlas.maxMipLevel, builtAtlas.mipLevels);
   tracker.registerWebGLTexture(gl, tex);
-
-  gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, builtAtlas.atlas.maxMipLevel);
-
-  for (const mip of builtAtlas.mipLevels) {
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      mip.level,
-      gl.RGBA8,
-      mip.width,
-      mip.height,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      mip.data,
-    );
-  }
-
-  gl.texParameteri(
-    gl.TEXTURE_2D,
-    gl.TEXTURE_MIN_FILTER,
-    builtAtlas.atlas.maxMipLevel > 0 ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR,
-  );
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.bindTexture(gl.TEXTURE_2D, null);
   return tex;
 }
 
@@ -289,25 +172,8 @@ function uploadExportSourceTexture(
   resource: PreparedSourceTexture,
   tracker: ExportResourceTracker,
 ): WebGLTexture {
-  const tex = gl.createTexture();
-  if (!tex) {
-    throw new ExportError(
-      'CONTEXT_INITIALIZATION_FAILED',
-      'Failed to allocate export source texture.',
-    );
-  }
+  const tex = uploadImageTextureToWebGL2(gl, resource.canvas, 'source');
   tracker.registerWebGLTexture(gl, tex);
-  gl.activeTexture(gl.TEXTURE1);
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  // Canonical portrait space uses +Y downward (v=0 at top, v=1 at bottom), matching unflipped canvas rows.
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, resource.canvas);
-  gl.bindTexture(gl.TEXTURE_2D, null);
   return tex;
 }
 
@@ -788,7 +654,7 @@ export async function createIsolatedExportSurface(
       );
     }
 
-    const clearRgba = resolveClearRgba(options.background);
+    const clearRgba = resolveExportClearRgba(options.background);
     const surface: ExportRenderSurface = {
       surfaceType: surfaceCanvas.surfaceType,
       canvas: surfaceCanvas.canvas,
@@ -826,92 +692,36 @@ export async function createIsolatedExportSurface(
         throw new ExportError('CONTEXT_LOST', 'Export WebGL2 context lost prior to frame render.');
       }
 
-      const finishingProgress = computeFinishingProgress(safeElapsed);
-      const finishingIntensity = computeFinishingIntensity(safeElapsed);
-      const finishingSweepOffset =
-        finishingIntensity > 0
-          ? computeFinishingSweepOffset(finishingProgress)
-          : FINISHING_SWEEP_MIN_DIAG;
-
-      gl.viewport(0, 0, options.widthPx, options.heightPx);
-      gl.clearColor(clearRgba.r, clearRgba.g, clearRgba.b, clearRgba.a);
-      gl.clear(gl.COLOR_BUFFER_BIT);
-
-      const instanceCount = bufferManager.getInstanceCount();
-      if (shouldRenderResidual && residualProgram && residualTexture) {
-        gl.useProgram(residualProgram.program);
-        gl.uniform2f(residualProgram.uniforms.uViewportScale, transform.scaleX, transform.scaleY);
-        gl.uniform2f(
-          residualProgram.uniforms.uViewportOffset,
-          transform.offsetX,
-          transform.offsetY,
+      try {
+        const result = renderExportWebGL2FrameToRgba(
+          gl,
+          {
+            widthPx: options.widthPx,
+            heightPx: options.heightPx,
+            widthNorm: compositionInput.composition.widthNorm,
+            heightNorm: compositionInput.composition.heightNorm,
+            clearRgba,
+            transform,
+            programState,
+            bufferManager,
+            atlasTexture,
+            sourceTexture,
+            residualProgram,
+            residualTexture,
+            shouldRenderResidual,
+            residualStrength,
+            residualVibrance,
+            colorVibrance,
+          },
+          safeElapsed,
         );
-        gl.uniform2f(
-          residualProgram.uniforms.uPortraitSize,
-          compositionInput.composition.widthNorm,
-          compositionInput.composition.heightNorm,
-        );
-        gl.uniform1i(residualProgram.uniforms.uResidualTexture, 1);
-        gl.uniform1f(residualProgram.uniforms.uResidualStrength, residualStrength);
-        if (residualProgram.uniforms.uResidualVibrance) {
-          gl.uniform1f(residualProgram.uniforms.uResidualVibrance, residualVibrance);
+        return result.rgba;
+      } catch (err) {
+        if (err instanceof ExportError && err.code === 'CONTEXT_LOST') {
+          contextLost = true;
         }
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, residualTexture);
-        bufferManager.bindVao(gl);
-        gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
-        gl.bindVertexArray(null);
-        gl.bindTexture(gl.TEXTURE_2D, null);
+        throw err;
       }
-      if (instanceCount > 0) {
-        gl.useProgram(programState.program);
-        gl.uniform2f(programState.uniforms.uViewportScale, transform.scaleX, transform.scaleY);
-        gl.uniform2f(programState.uniforms.uViewportOffset, transform.offsetX, transform.offsetY);
-        gl.uniform2f(
-          programState.uniforms.uPortraitSize,
-          compositionInput.composition.widthNorm,
-          compositionInput.composition.heightNorm,
-        );
-        gl.uniform1i(programState.uniforms.uGlyphAtlas, 0);
-        gl.uniform1i(programState.uniforms.uSourceTexture, 1);
-        gl.uniform1f(programState.uniforms.uUseSourceTexture, sourceTexture ? 1 : 0);
-        if (programState.uniforms.uVibrance) {
-          gl.uniform1f(programState.uniforms.uVibrance, colorVibrance);
-        }
-        gl.uniform1f(programState.uniforms.uElapsedMs, safeElapsed);
-        gl.uniform1f(programState.uniforms.uFinishingIntensity, finishingIntensity);
-        gl.uniform1f(programState.uniforms.uFinishingSweepOffset, finishingSweepOffset);
-
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
-        if (sourceTexture) {
-          gl.activeTexture(gl.TEXTURE1);
-          gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
-        }
-        bufferManager.bindVao(gl);
-        gl.drawElementsInstanced(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0, instanceCount);
-        gl.bindVertexArray(null);
-        gl.bindTexture(gl.TEXTURE_2D, null);
-      }
-
-      const bottomToTop = new Uint8Array(options.widthPx * options.heightPx * 4);
-      gl.readPixels(
-        0,
-        0,
-        options.widthPx,
-        options.heightPx,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        bottomToTop,
-      );
-      if (gl.isContextLost()) {
-        contextLost = true;
-        throw new ExportError('CONTEXT_LOST', 'Export WebGL2 context lost during pixel readback.');
-      }
-
-      const rgba = flipRgbaRowsVertical(bottomToTop, options.widthPx, options.heightPx);
-      unpremultiplyRgbaInPlace(rgba);
-      return rgba;
     };
 
     const dispose = (): void => {
