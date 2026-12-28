@@ -50,6 +50,60 @@ export interface ExportWebGL2ReadbackResult {
 }
 
 /**
+ * Per-export-job reusable bottom-to-top WebGL2 readback scratch buffer.
+ *
+ * Ownership contract (M7C-4A):
+ * - Strictly owned by a single sequential export job; never shared across concurrent exports.
+ * - Passed only to `gl.readPixels()` and immediately read by `flipRgbaRowsVertical()`, which
+ *   always copies rows into a brand-new standalone transferable `Uint8ClampedArray`.
+ * - NEVER returned or transferred over MessagePort/postMessage so its ArrayBuffer cannot be detached.
+ */
+export interface ExportReadbackScratchBuffer {
+  buffer: Uint8Array | null;
+  allocationCount: number;
+}
+
+export function createExportReadbackScratchBuffer(): ExportReadbackScratchBuffer {
+  return { buffer: null, allocationCount: 0 };
+}
+
+function isArrayBufferDetached(buffer: ArrayBuffer): boolean {
+  return 'detached' in buffer && (buffer as { readonly detached?: unknown }).detached === true;
+}
+
+export function acquireExportReadbackScratchBuffer(
+  scratch: ExportReadbackScratchBuffer,
+  requiredBytes: number,
+): Uint8Array {
+  if (!Number.isInteger(requiredBytes) || requiredBytes <= 0) {
+    throw new ExportError(
+      'RENDER_FAILED',
+      `Invalid readback scratch buffer size: ${requiredBytes} bytes.`,
+    );
+  }
+  const existing = scratch.buffer;
+  if (existing) {
+    if (!(existing.buffer instanceof ArrayBuffer) || isArrayBufferDetached(existing.buffer)) {
+      throw new ExportError(
+        'RENDER_FAILED',
+        'Readback scratch buffer is detached and cannot be reused safely.',
+      );
+    }
+    if (existing.byteLength === requiredBytes) {
+      return existing;
+    }
+  }
+  const allocated = new Uint8Array(requiredBytes);
+  scratch.buffer = allocated;
+  scratch.allocationCount += 1;
+  return allocated;
+}
+
+export function releaseExportReadbackScratchBuffer(scratch: ExportReadbackScratchBuffer): void {
+  scratch.buffer = null;
+}
+
+/**
  * Resolves background clear RGBA matching premultiplied WebGL2 export clearing.
  */
 export function resolveExportClearRgba(background: ExportBackgroundConfig): RGBAColorFloat {
@@ -313,16 +367,21 @@ export function renderExportWebGL2FrameToRgba(
   gl: WebGL2RenderingContext,
   state: ExportWebGL2DrawState,
   elapsedMs: number,
+  scratch?: ExportReadbackScratchBuffer,
 ): ExportWebGL2ReadbackResult {
   const renderMs = renderExportWebGL2FrameDraw(gl, state, elapsedMs);
 
   const readStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const bottomToTop = new Uint8Array(state.widthPx * state.heightPx * 4);
+  const requiredBytes = state.widthPx * state.heightPx * 4;
+  const bottomToTop = scratch
+    ? acquireExportReadbackScratchBuffer(scratch, requiredBytes)
+    : new Uint8Array(requiredBytes);
   gl.readPixels(0, 0, state.widthPx, state.heightPx, gl.RGBA, gl.UNSIGNED_BYTE, bottomToTop);
   if (gl.isContextLost()) {
     throw new ExportError('CONTEXT_LOST', 'Export WebGL2 context lost during pixel readback.');
   }
 
+  // Always copies into a brand-new standalone Uint8ClampedArray so `bottomToTop` stays owned here.
   const rgba = flipRgbaRowsVertical(bottomToTop, state.widthPx, state.heightPx);
   unpremultiplyRgbaInPlace(rgba);
   const doneMs = typeof performance !== 'undefined' ? performance.now() : Date.now();

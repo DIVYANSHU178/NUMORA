@@ -9,11 +9,14 @@ import { GPUInstanceBufferManager } from '../renderer/gpuInstanceBuffer';
 import { createPortraitShaderProgram, type CompiledPortraitProgram } from '../renderer/shaders';
 import {
   computeExportViewportTransform,
+  createExportReadbackScratchBuffer,
+  releaseExportReadbackScratchBuffer,
   renderExportWebGL2FrameDraw,
   renderExportWebGL2FrameToRgba,
   resolveExportClearRgba,
   uploadAtlasTextureToWebGL2,
   uploadImageTextureToWebGL2,
+  type ExportReadbackScratchBuffer,
   type ExportWebGL2DrawState,
 } from './exportWebglDraw';
 import { parseHexBackgroundColor } from '../renderer/rendererTypes';
@@ -63,6 +66,8 @@ export interface ExportRenderWorkerRuntimeDeps {
         readonly readbackMs?: number;
       })
     | undefined;
+  /** Optional override for missing-ACK watchdog timeout in GIF relay (defaults to 60,000 ms). */
+  readonly gifRelayAckTimeoutMs?: number | undefined;
 }
 
 export interface ExportRenderWorkerRuntime {
@@ -79,7 +84,9 @@ interface OwnedGpuResources {
   contextLostListener: ((event: Event) => void) | null;
   bitmaps: ImageBitmap[];
   activeRelayPort: MessagePort | null;
+  cancelRelayWaiters: (() => void) | null;
   activeVideoEncoder: VideoEncoder | null;
+  readbackScratch: ExportReadbackScratchBuffer;
   programState: CompiledPortraitProgram | null;
   residualProgram: CompiledResidualProgram | null;
   bufferManager: GPUInstanceBufferManager | null;
@@ -126,6 +133,15 @@ function closeOwnedBitmaps(bitmaps: ImageBitmap[]): void {
 }
 
 function closeRelayPort(resources: OwnedGpuResources): void {
+  const cancelWaiters = resources.cancelRelayWaiters;
+  resources.cancelRelayWaiters = null;
+  if (cancelWaiters) {
+    try {
+      cancelWaiters();
+    } catch {
+      // Ignore waiter teardown failures
+    }
+  }
   const port = resources.activeRelayPort;
   if (!port) {
     return;
@@ -158,6 +174,7 @@ function closeVideoEncoder(resources: OwnedGpuResources): void {
 function releaseOwnedSurface(resources: OwnedGpuResources): void {
   closeRelayPort(resources);
   closeVideoEncoder(resources);
+  releaseExportReadbackScratchBuffer(resources.readbackScratch);
   const {
     canvas,
     gl,
@@ -400,7 +417,9 @@ export function createExportRenderWorkerRuntime(
     contextLostListener: null,
     bitmaps: [],
     activeRelayPort: null,
+    cancelRelayWaiters: null,
     activeVideoEncoder: null,
+    readbackScratch: createExportReadbackScratchBuffer(),
     programState: null,
     residualProgram: null,
     bufferManager: null,
@@ -715,16 +734,220 @@ export function createExportRenderWorkerRuntime(
         const totalFrames = frames.length;
         const port = req.port;
         const RELAY_PROGRESS_THROTTLE_MS = 40;
+        /**
+         * M7C-4A bounded two-frame inter-worker pipeline:
+         * - At most 1 frame actively being encoded by `gifEncoder.worker`.
+         * - At most 1 additional frame buffered/in flight over the ordered MessagePort.
+         * - Strictly zero unbounded pending frame queues.
+         */
+        const MAX_IN_FLIGHT_GIF_FRAMES = 2;
+        const ackTimeoutMs =
+          typeof deps.gifRelayAckTimeoutMs === 'number' &&
+          Number.isFinite(deps.gifRelayAckTimeoutMs) &&
+          deps.gifRelayAckTimeoutMs > 0
+            ? deps.gifRelayAckTimeoutMs
+            : 60_000;
 
         void (async () => {
           let totalRenderMs = 0;
           let totalReadbackMs = 0;
           let lastProgressEmitMs = 0;
-          try {
-            for (let i = 0; i < totalFrames; i += 1) {
-              if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+          let inFlightCount = 0;
+          let nextExpectedAckIndex = 0;
+          let fatalError: Error | null = null;
+          let cancelled = false;
+          let ackTimer: ReturnType<typeof setTimeout> | null = null;
+          let waiterWake: (() => void) | null = null;
+
+          const clearAckTimer = (): void => {
+            if (ackTimer !== null) {
+              clearTimeout(ackTimer);
+              ackTimer = null;
+            }
+          };
+
+          const wakeWaiter = (): void => {
+            const wake = waiterWake;
+            waiterWake = null;
+            if (wake) {
+              wake();
+            }
+          };
+
+          const recordFatal = (err: Error): void => {
+            if (fatalError || cancelled) {
+              return;
+            }
+            fatalError = err;
+            clearAckTimer();
+            wakeWaiter();
+          };
+
+          const scheduleAckTimer = (): void => {
+            clearAckTimer();
+            if (inFlightCount <= 0 || fatalError || cancelled) {
+              return;
+            }
+            ackTimer = setTimeout(() => {
+              ackTimer = null;
+              if (inFlightCount > 0 && !fatalError && !cancelled) {
+                recordFatal(
+                  new Error(
+                    `GIF relay timed out waiting for acknowledgement of frame ${nextExpectedAckIndex} after ${ackTimeoutMs}ms.`,
+                  ),
+                );
+              }
+            }, ackTimeoutMs);
+          };
+
+          const isAborted = (): boolean =>
+            cancelled || terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY';
+          const hasFatalError = (): boolean => fatalError !== null;
+
+          const onMessage = (ev: MessageEvent<unknown>): void => {
+            if (fatalError || isAborted()) {
+              return;
+            }
+            const data = ev.data as {
+              type?: unknown;
+              jobId?: unknown;
+              frameIndex?: unknown;
+              encodeMs?: unknown;
+              message?: unknown;
+            } | null;
+            if (!data || typeof data !== 'object' || data.jobId !== gifJobId) {
+              return;
+            }
+            if (data.type === 'ERROR') {
+              recordFatal(
+                new Error(
+                  typeof data.message === 'string'
+                    ? data.message
+                    : 'GIF encoder worker reported an error over relay port.',
+                ),
+              );
+              return;
+            }
+            if (data.type === 'FRAME_ENCODED') {
+              if (inFlightCount <= 0) {
+                recordFatal(
+                  new Error(
+                    `Unexpected GIF relay ACK ${String(data.frameIndex)} with no frames in flight.`,
+                  ),
+                );
                 return;
               }
+              if (
+                typeof data.frameIndex !== 'number' ||
+                !Number.isInteger(data.frameIndex) ||
+                data.frameIndex < 0
+              ) {
+                recordFatal(
+                  new Error(`Invalid GIF relay ACK frameIndex: ${String(data.frameIndex)}.`),
+                );
+                return;
+              }
+              if (data.frameIndex < nextExpectedAckIndex) {
+                recordFatal(
+                  new Error(
+                    `Duplicate GIF relay ACK ${data.frameIndex} (expected ${nextExpectedAckIndex}).`,
+                  ),
+                );
+                return;
+              }
+              if (data.frameIndex !== nextExpectedAckIndex) {
+                recordFatal(
+                  new Error(
+                    `GIF relay out-of-order ACK ${data.frameIndex} (expected ${nextExpectedAckIndex}).`,
+                  ),
+                );
+                return;
+              }
+
+              const ackIndex = data.frameIndex;
+              const ackDesc = frames[ackIndex]!;
+              const encodeMs =
+                typeof data.encodeMs === 'number' && Number.isFinite(data.encodeMs)
+                  ? data.encodeMs
+                  : 0;
+              inFlightCount -= 1;
+              nextExpectedAckIndex += 1;
+              if (inFlightCount > 0) {
+                scheduleAckTimer();
+              } else {
+                clearAckTimer();
+              }
+
+              const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              if (
+                ackIndex === 0 ||
+                ackIndex === totalFrames - 1 ||
+                now - lastProgressEmitMs >= RELAY_PROGRESS_THROTTLE_MS
+              ) {
+                safeEmit({
+                  type: 'RELAY_PROGRESS',
+                  jobId,
+                  requestId,
+                  frameIndex: ackDesc.frameIndex,
+                  totalFrames,
+                  stage: ackDesc.stage,
+                  encodeMs,
+                });
+                lastProgressEmitMs = now;
+              }
+              wakeWaiter();
+            }
+          };
+
+          const onMessageError = (): void => {
+            recordFatal(new Error('GIF relay port failed to deserialize acknowledgement.'));
+          };
+
+          const onPortClose = (): void => {
+            if (inFlightCount > 0 && !fatalError && !isAborted()) {
+              recordFatal(
+                new Error(
+                  `GIF relay port closed unexpectedly with ${inFlightCount} unacknowledged frame(s) (next expected ${nextExpectedAckIndex}).`,
+                ),
+              );
+            }
+          };
+
+          const waitUntil = async (predicate: () => boolean): Promise<void> => {
+            while (!predicate() && !hasFatalError() && !isAborted()) {
+              await new Promise<void>((resolve) => {
+                waiterWake = resolve;
+              });
+            }
+            if (fatalError) {
+              throw fatalError;
+            }
+          };
+
+          owned.cancelRelayWaiters = () => {
+            cancelled = true;
+            clearAckTimer();
+            wakeWaiter();
+          };
+          port.onmessage = onMessage;
+          port.onmessageerror = onMessageError;
+          if (typeof port.addEventListener === 'function') {
+            port.addEventListener('close', onPortClose);
+          }
+
+          try {
+            for (let i = 0; i < totalFrames; i += 1) {
+              // Strictly bounded: never hold more than MAX_IN_FLIGHT_GIF_FRAMES (2) outstanding.
+              if (inFlightCount >= MAX_IN_FLIGHT_GIF_FRAMES) {
+                await waitUntil(() => inFlightCount < MAX_IN_FLIGHT_GIF_FRAMES);
+              }
+              if (fatalError) {
+                throw fatalError;
+              }
+              if (isAborted()) {
+                return;
+              }
+
               const desc = frames[i]!;
               let rgbaBuffer: ArrayBuffer;
               let renderMs = 0;
@@ -744,7 +967,12 @@ export function createExportRenderWorkerRuntime(
                 if (gl.isContextLost()) {
                   throw new Error('Export OffscreenCanvas WebGL2 context lost during GIF relay.');
                 }
-                const rendered = renderExportWebGL2FrameToRgba(gl, drawState, desc.renderElapsedMs);
+                const rendered = renderExportWebGL2FrameToRgba(
+                  gl,
+                  drawState,
+                  desc.renderElapsedMs,
+                  owned.readbackScratch,
+                );
                 rgbaBuffer = rendered.rgba.buffer as ArrayBuffer;
                 renderMs = rendered.renderMs;
                 readbackMs = rendered.readbackMs;
@@ -754,99 +982,61 @@ export function createExportRenderWorkerRuntime(
               totalReadbackMs += readbackMs;
               expectedFrameIndex = i + 1;
 
-              // Strictly in-flight = 1: wait for gifEncoder.worker acknowledgement over MessagePort
-              const ack = await new Promise<{ readonly encodeMs: number }>((resolve, reject) => {
-                let settled = false;
-                const onMessage = (ev: MessageEvent<unknown>): void => {
-                  if (settled) return;
-                  const data = ev.data as {
-                    type?: unknown;
-                    jobId?: unknown;
-                    frameIndex?: unknown;
-                    encodeMs?: unknown;
-                    message?: unknown;
-                  } | null;
-                  if (!data || typeof data !== 'object' || data.jobId !== gifJobId) {
-                    return;
-                  }
-                  if (data.type === 'ERROR') {
-                    settled = true;
-                    reject(
-                      new Error(
-                        typeof data.message === 'string'
-                          ? data.message
-                          : 'GIF encoder worker reported an error over relay port.',
-                      ),
-                    );
-                    return;
-                  }
-                  if (data.type === 'FRAME_ENCODED') {
-                    if (data.frameIndex !== desc.frameIndex) {
-                      settled = true;
-                      reject(
-                        new Error(
-                          `GIF relay out-of-order ACK ${String(data.frameIndex)} (expected ${desc.frameIndex}).`,
-                        ),
-                      );
-                      return;
-                    }
-                    settled = true;
-                    resolve({
-                      encodeMs:
-                        typeof data.encodeMs === 'number' && Number.isFinite(data.encodeMs)
-                          ? data.encodeMs
-                          : 0,
-                    });
-                  }
-                };
-                const onMessageError = (): void => {
-                  if (settled) return;
-                  settled = true;
-                  reject(new Error('GIF relay port failed to deserialize acknowledgement.'));
-                };
-                port.onmessage = onMessage;
-                port.onmessageerror = onMessageError;
-                try {
-                  port.postMessage(
-                    {
-                      type: 'ENCODE_FRAME',
-                      jobId: gifJobId,
-                      frameIndex: desc.frameIndex,
-                      delayMs: desc.delayMs,
-                      stage: desc.stage,
-                      rgbaBuffer,
-                    },
-                    [rgbaBuffer],
-                  );
-                } catch (err) {
-                  settled = true;
-                  reject(err);
-                }
-              });
-
-              if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+              if (fatalError) {
+                throw fatalError;
+              }
+              if (isAborted()) {
                 return;
               }
 
-              const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-              if (
-                i === 0 ||
-                i === totalFrames - 1 ||
-                now - lastProgressEmitMs >= RELAY_PROGRESS_THROTTLE_MS
-              ) {
-                safeEmit({
-                  type: 'RELAY_PROGRESS',
-                  jobId,
-                  requestId,
-                  frameIndex: desc.frameIndex,
-                  totalFrames,
-                  stage: desc.stage,
-                  encodeMs: ack.encodeMs,
-                });
-                lastProgressEmitMs = now;
+              // Increment before postMessage so synchronous mock ports never see inFlightCount === 0.
+              inFlightCount += 1;
+              if (inFlightCount === 1) {
+                scheduleAckTimer();
+              }
+              try {
+                port.postMessage(
+                  {
+                    type: 'ENCODE_FRAME',
+                    jobId: gifJobId,
+                    frameIndex: desc.frameIndex,
+                    delayMs: desc.delayMs,
+                    stage: desc.stage,
+                    rgbaBuffer,
+                  },
+                  [rgbaBuffer],
+                );
+              } catch (err) {
+                inFlightCount = Math.max(0, inFlightCount - 1);
+                if (inFlightCount === 0) {
+                  clearAckTimer();
+                }
+                throw err;
               }
             }
 
+            // Drain all remaining in-flight acknowledgements before emitting RELAY_COMPLETE.
+            if (inFlightCount > 0) {
+              await waitUntil(() => inFlightCount === 0);
+            }
+            if (fatalError) {
+              throw fatalError;
+            }
+            if (isAborted()) {
+              return;
+            }
+            if (nextExpectedAckIndex !== totalFrames) {
+              throw new Error(
+                `GIF relay ended with ${nextExpectedAckIndex} of ${totalFrames} frames acknowledged.`,
+              );
+            }
+
+            clearAckTimer();
+            if (typeof port.removeEventListener === 'function') {
+              port.removeEventListener('close', onPortClose);
+            }
+            owned.cancelRelayWaiters = null;
+            releaseExportReadbackScratchBuffer(owned.readbackScratch);
             closeRelayPort(owned);
             asyncOperationActive = false;
             safeEmit({
@@ -858,14 +1048,33 @@ export function createExportRenderWorkerRuntime(
               readbackMs: totalReadbackMs,
             });
           } catch (err) {
+            clearAckTimer();
+            if (typeof port.removeEventListener === 'function') {
+              port.removeEventListener('close', onPortClose);
+            }
+            owned.cancelRelayWaiters = null;
+            releaseExportReadbackScratchBuffer(owned.readbackScratch);
             asyncOperationActive = false;
-            if (terminalDisposed || cancelledJobIds.has(jobId) || state !== 'READY') {
+            if (isAborted()) {
               closeRelayPort(owned);
               return;
             }
             const msg = err instanceof Error ? err.message : 'GIF worker relay failed.';
             const isLost = msg.toLowerCase().includes('context lost');
             failJob(jobId, isLost ? 'CONTEXT_LOST' : 'RENDER_FAILED', msg, requestId);
+          } finally {
+            clearAckTimer();
+            if (typeof port.removeEventListener === 'function') {
+              port.removeEventListener('close', onPortClose);
+            }
+            if (owned.cancelRelayWaiters) {
+              owned.cancelRelayWaiters = null;
+            }
+            releaseExportReadbackScratchBuffer(owned.readbackScratch);
+            asyncOperationActive = false;
+            if (isAborted()) {
+              closeRelayPort(owned);
+            }
           }
         })();
         return;

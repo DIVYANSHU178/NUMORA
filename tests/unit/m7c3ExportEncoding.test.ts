@@ -11,6 +11,12 @@ import {
   type ExportWebGL2ContextLike,
 } from '../../src/engine/export/exportRenderWorkerRuntime';
 import { createGifWorkerRuntime } from '../../src/engine/export/gifWorkerRuntime';
+import {
+  acquireExportReadbackScratchBuffer,
+  createExportReadbackScratchBuffer,
+  releaseExportReadbackScratchBuffer,
+  renderExportWebGL2FrameToRgba,
+} from '../../src/engine/export/exportWebglDraw';
 import { createPngExportEncoder } from '../../src/engine/export/pngEncoder';
 import { createJpegExportEncoder } from '../../src/engine/export/jpegEncoder';
 import { ExportResourceRegistry } from '../../src/engine/export/exportResources';
@@ -471,5 +477,406 @@ describe('M7C-3 Direct Worker-to-Worker GIF MessageChannel Relay', () => {
       code: 'RENDER_FAILED',
     });
     expect(pair.closeA).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('M7C-4A Bounded Two-Frame GIF Pipeline & Scratch Buffer', () => {
+  it('bounds in-flight frames strictly to 2, overlaps frame N+1 with encoding frame N, and preserves order/timestamps/GIF89a parity', async () => {
+    const pair = makeFakePortPair();
+    const renderResponses: ExportRenderWorkerResponse[] = [];
+    const receivedFrames: Array<{ frameIndex: number; delayMs: number; stage: string }> = [];
+    const pendingEncodes: Array<{ frameIndex: number; finish: () => void }> = [];
+    let activeInFlight = 0;
+    let maxInFlightObserved = 0;
+    let completedGifBytes: Uint8Array | null = null;
+
+    const gifRuntime = createGifWorkerRuntime({
+      postResponse: (msg) => {
+        if (msg.type === 'FRAME_ENCODED' || msg.type === 'ERROR') {
+          activeInFlight -= 1;
+          pair.rawB.postMessage(msg);
+        } else if (msg.type === 'COMPLETE') {
+          completedGifBytes = new Uint8Array(msg.gifBuffer);
+        }
+      },
+    });
+
+    gifRuntime.handleMessage({
+      type: 'INIT',
+      jobId: 901,
+      widthPx: 16,
+      heightPx: 16,
+      totalFrames: 5,
+      maxColors: 32,
+      transparentBackground: false,
+      backgroundHexColor: '#07080B',
+      loopRepeatCount: 0,
+    });
+
+    pair.rawB.onmessage = (ev) => {
+      const msg = ev.data as {
+        type: string;
+        jobId: number;
+        frameIndex: number;
+        delayMs: number;
+        stage: string;
+        rgbaBuffer: ArrayBuffer;
+      };
+      activeInFlight += 1;
+      maxInFlightObserved = Math.max(maxInFlightObserved, activeInFlight);
+      receivedFrames.push({
+        frameIndex: msg.frameIndex,
+        delayMs: msg.delayMs,
+        stage: msg.stage,
+      });
+      pendingEncodes.push({
+        frameIndex: msg.frameIndex,
+        finish: () => gifRuntime.handleMessage(msg),
+      });
+    };
+
+    const renderRt = createExportRenderWorkerRuntime({
+      isOffscreenCanvasSupported: () => true,
+      createOffscreenCanvas: () => makeMockCanvas().canvas,
+      mockRenderFrame: (frameIndex) => {
+        const pixels = new Uint8Array(16 * 16 * 4);
+        for (let i = 0; i < pixels.length; i += 4) {
+          pixels[i] = 30 * (frameIndex + 1);
+          pixels[i + 1] = 100;
+          pixels[i + 2] = 200;
+          pixels[i + 3] = 255;
+        }
+        return { rgbaBuffer: pixels.buffer, renderMs: 0.5, readbackMs: 1.0 };
+      },
+      postResponse: (msg) => renderResponses.push(msg),
+    });
+
+    renderRt.handleMessage(makeInitPayload(41));
+    renderRt.handleMessage({
+      type: 'START_GIF_RELAY',
+      jobId: 41,
+      requestId: 1,
+      gifJobId: 901,
+      port: pair.port1,
+      frames: [
+        { frameIndex: 0, delayMs: 60, renderElapsedMs: 0, stage: 'EMERGENCE' },
+        { frameIndex: 1, delayMs: 70, renderElapsedMs: 1000, stage: 'EMERGENCE' },
+        { frameIndex: 2, delayMs: 80, renderElapsedMs: 2000, stage: 'FORMATION' },
+        { frameIndex: 3, delayMs: 60, renderElapsedMs: 3000, stage: 'FORMATION' },
+        { frameIndex: 4, delayMs: 70, renderElapsedMs: 6500, stage: 'COMPLETED' },
+      ],
+    });
+
+    // Wait for initial fill — pipeline MUST stop at exactly 2 frames in flight
+    await new Promise((r) => setTimeout(r, 20));
+    expect(maxInFlightObserved).toBe(2);
+    expect(pendingEncodes.map((p) => p.frameIndex)).toEqual([0, 1]);
+
+    // Step through each ACK one by one and confirm strict bound <= 2 throughout
+    for (let step = 0; step < 5; step += 1) {
+      const next = pendingEncodes.shift();
+      expect(next?.frameIndex).toBe(step);
+      next!.finish();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(maxInFlightObserved).toBe(2);
+      expect(activeInFlight).toBeLessThanOrEqual(2);
+    }
+
+    expect(activeInFlight).toBe(0);
+    expect(receivedFrames).toEqual([
+      { frameIndex: 0, delayMs: 60, stage: 'EMERGENCE' },
+      { frameIndex: 1, delayMs: 70, stage: 'EMERGENCE' },
+      { frameIndex: 2, delayMs: 80, stage: 'FORMATION' },
+      { frameIndex: 3, delayMs: 60, stage: 'FORMATION' },
+      { frameIndex: 4, delayMs: 70, stage: 'COMPLETED' },
+    ]);
+    expect(renderResponses.at(-1)).toMatchObject({
+      type: 'RELAY_COMPLETE',
+      jobId: 41,
+      requestId: 1,
+      totalFrames: 5,
+    });
+    expect(pair.closeA).toHaveBeenCalledTimes(1);
+
+    gifRuntime.handleMessage({ type: 'FINISH', jobId: 901 });
+    expect(completedGifBytes).not.toBeNull();
+    expect(String.fromCharCode(...completedGifBytes!.slice(0, 6))).toBe('GIF89a');
+    expect(completedGifBytes![completedGifBytes!.length - 1]).toBe(0x3b);
+    renderRt.dispose();
+  });
+
+  it('rejects duplicate ACKs, out-of-order ACKs, missing ACKs (timeout), and port closure cleanly', async () => {
+    // 1. Duplicate ACK
+    {
+      const pair = makeFakePortPair();
+      const responses: ExportRenderWorkerResponse[] = [];
+      let sent = 0;
+      pair.rawB.onmessage = () => {
+        sent += 1;
+        if (sent === 1) {
+          pair.rawB.postMessage({ type: 'FRAME_ENCODED', jobId: 501, frameIndex: 0, encodeMs: 1 });
+          pair.rawB.postMessage({ type: 'FRAME_ENCODED', jobId: 501, frameIndex: 0, encodeMs: 1 });
+        }
+      };
+      const rt = createExportRenderWorkerRuntime({
+        isOffscreenCanvasSupported: () => true,
+        createOffscreenCanvas: () => makeMockCanvas().canvas,
+        mockRenderFrame: () => ({ rgbaBuffer: new ArrayBuffer(16 * 16 * 4) }),
+        postResponse: (m) => responses.push(m),
+      });
+      rt.handleMessage(makeInitPayload(51));
+      rt.handleMessage({
+        type: 'START_GIF_RELAY',
+        jobId: 51,
+        requestId: 1,
+        gifJobId: 501,
+        port: pair.port1,
+        frames: [
+          { frameIndex: 0, delayMs: 60, renderElapsedMs: 0, stage: 'EMERGENCE' },
+          { frameIndex: 1, delayMs: 60, renderElapsedMs: 60, stage: 'FORMATION' },
+          { frameIndex: 2, delayMs: 60, renderElapsedMs: 120, stage: 'COMPLETED' },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(rt.getState()).toBe('FAILED');
+      expect(responses.at(-1)).toMatchObject({ type: 'ERROR', code: 'RENDER_FAILED' });
+      expect((responses.at(-1) as { message?: string }).message).toMatch(/duplicate/i);
+      expect(pair.closeA).toHaveBeenCalledTimes(1);
+    }
+
+    // 2. Out-of-order ACK
+    {
+      const pair = makeFakePortPair();
+      const responses: ExportRenderWorkerResponse[] = [];
+      let sent = 0;
+      pair.rawB.onmessage = () => {
+        sent += 1;
+        if (sent === 2) {
+          pair.rawB.postMessage({ type: 'FRAME_ENCODED', jobId: 502, frameIndex: 1, encodeMs: 1 });
+        }
+      };
+      const rt = createExportRenderWorkerRuntime({
+        isOffscreenCanvasSupported: () => true,
+        createOffscreenCanvas: () => makeMockCanvas().canvas,
+        mockRenderFrame: () => ({ rgbaBuffer: new ArrayBuffer(16 * 16 * 4) }),
+        postResponse: (m) => responses.push(m),
+      });
+      rt.handleMessage(makeInitPayload(52));
+      rt.handleMessage({
+        type: 'START_GIF_RELAY',
+        jobId: 52,
+        requestId: 1,
+        gifJobId: 502,
+        port: pair.port1,
+        frames: [
+          { frameIndex: 0, delayMs: 60, renderElapsedMs: 0, stage: 'EMERGENCE' },
+          { frameIndex: 1, delayMs: 60, renderElapsedMs: 60, stage: 'COMPLETED' },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(rt.getState()).toBe('FAILED');
+      expect((responses.at(-1) as { message?: string }).message).toMatch(/out-of-order/i);
+      expect(pair.closeA).toHaveBeenCalledTimes(1);
+    }
+
+    // 3. Missing ACK timeout
+    {
+      const pair = makeFakePortPair();
+      const responses: ExportRenderWorkerResponse[] = [];
+      pair.rawB.onmessage = () => {
+        // Deliberately drop ACK
+      };
+      const rt = createExportRenderWorkerRuntime({
+        isOffscreenCanvasSupported: () => true,
+        createOffscreenCanvas: () => makeMockCanvas().canvas,
+        mockRenderFrame: () => ({ rgbaBuffer: new ArrayBuffer(16 * 16 * 4) }),
+        gifRelayAckTimeoutMs: 40,
+        postResponse: (m) => responses.push(m),
+      });
+      rt.handleMessage(makeInitPayload(53));
+      rt.handleMessage({
+        type: 'START_GIF_RELAY',
+        jobId: 53,
+        requestId: 1,
+        gifJobId: 503,
+        port: pair.port1,
+        frames: [
+          { frameIndex: 0, delayMs: 60, renderElapsedMs: 0, stage: 'EMERGENCE' },
+          { frameIndex: 1, delayMs: 60, renderElapsedMs: 60, stage: 'COMPLETED' },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 90));
+      expect(rt.getState()).toBe('FAILED');
+      expect((responses.at(-1) as { message?: string }).message).toMatch(/timed out/i);
+      expect(pair.closeA).toHaveBeenCalledTimes(1);
+    }
+
+    // 4. Unexpected port close event while frames in flight
+    {
+      const listeners = new Map<string, Set<() => void>>();
+      const closeA = vi.fn();
+      const portA = {
+        onmessage: null as ((ev: MessageEvent<unknown>) => void) | null,
+        onmessageerror: null as ((ev: MessageEvent<unknown>) => void) | null,
+        postMessage: vi.fn(),
+        close: closeA,
+        addEventListener(type: string, fn: () => void) {
+          let set = listeners.get(type);
+          if (!set) {
+            set = new Set();
+            listeners.set(type, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener(type: string, fn: () => void) {
+          listeners.get(type)?.delete(fn);
+        },
+      };
+      const responses: ExportRenderWorkerResponse[] = [];
+      const rt = createExportRenderWorkerRuntime({
+        isOffscreenCanvasSupported: () => true,
+        createOffscreenCanvas: () => makeMockCanvas().canvas,
+        mockRenderFrame: () => ({ rgbaBuffer: new ArrayBuffer(16 * 16 * 4) }),
+        postResponse: (m) => responses.push(m),
+      });
+      rt.handleMessage(makeInitPayload(54));
+      rt.handleMessage({
+        type: 'START_GIF_RELAY',
+        jobId: 54,
+        requestId: 1,
+        gifJobId: 504,
+        port: portA as unknown as MessagePort,
+        frames: [{ frameIndex: 0, delayMs: 60, renderElapsedMs: 0, stage: 'COMPLETED' }],
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      for (const fn of listeners.get('close') ?? []) fn();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(rt.getState()).toBe('FAILED');
+      expect((responses.at(-1) as { message?: string }).message).toMatch(/closed unexpectedly/i);
+      expect(closeA).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('cancels cleanly during overlap without emitting RELAY_COMPLETE or ERROR and closes the port', async () => {
+    const pair = makeFakePortPair();
+    const responses: ExportRenderWorkerResponse[] = [];
+    pair.rawB.onmessage = () => {
+      // Hold ACKs indefinitely to simulate active overlap wait
+    };
+    const rt = createExportRenderWorkerRuntime({
+      isOffscreenCanvasSupported: () => true,
+      createOffscreenCanvas: () => makeMockCanvas().canvas,
+      mockRenderFrame: () => ({ rgbaBuffer: new ArrayBuffer(16 * 16 * 4) }),
+      gifRelayAckTimeoutMs: 5_000,
+      postResponse: (m) => responses.push(m),
+    });
+
+    rt.handleMessage(makeInitPayload(60));
+    rt.handleMessage({
+      type: 'START_GIF_RELAY',
+      jobId: 60,
+      requestId: 1,
+      gifJobId: 601,
+      port: pair.port1,
+      frames: [
+        { frameIndex: 0, delayMs: 60, renderElapsedMs: 0, stage: 'EMERGENCE' },
+        { frameIndex: 1, delayMs: 60, renderElapsedMs: 60, stage: 'FORMATION' },
+        { frameIndex: 2, delayMs: 60, renderElapsedMs: 120, stage: 'COMPLETED' },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    rt.handleMessage({ type: 'CANCEL', jobId: 60 });
+    await new Promise((r) => setTimeout(r, 25));
+
+    expect(rt.getState()).toBe('CANCELLED');
+    expect(pair.closeA).toHaveBeenCalledTimes(1);
+    expect(responses.some((r) => r.type === 'RELAY_COMPLETE')).toBe(false);
+    expect(responses.some((r) => r.type === 'ERROR')).toBe(false);
+    expect(responses.at(-1)).toMatchObject({ type: 'CANCELLED', jobId: 60 });
+    rt.dispose();
+  });
+
+  it('reuses readback scratch buffer across frames, resizes on dimension change, isolates jobs, and rejects detached buffers', () => {
+    const scratchA = createExportReadbackScratchBuffer();
+    const scratchB = createExportReadbackScratchBuffer();
+    expect(scratchA.allocationCount).toBe(0);
+
+    const buf1 = acquireExportReadbackScratchBuffer(scratchA, 16 * 16 * 4);
+    const buf2 = acquireExportReadbackScratchBuffer(scratchA, 16 * 16 * 4);
+    expect(buf2).toBe(buf1);
+    expect(scratchA.allocationCount).toBe(1);
+
+    // Dimension resize safely allocates a new buffer
+    const bufResized = acquireExportReadbackScratchBuffer(scratchA, 32 * 32 * 4);
+    expect(bufResized).not.toBe(buf1);
+    expect(bufResized.byteLength).toBe(32 * 32 * 4);
+    expect(scratchA.allocationCount).toBe(2);
+
+    // Independent jobs never share scratch storage
+    const bufB = acquireExportReadbackScratchBuffer(scratchB, 32 * 32 * 4);
+    expect(bufB.buffer).not.toBe(bufResized.buffer);
+
+    // Returned RGBA from renderExportWebGL2FrameToRgba is completely separate from scratch
+    const mockGl = {
+      RGBA: 0x1908,
+      UNSIGNED_BYTE: 0x1401,
+      COLOR_BUFFER_BIT: 0x4000,
+      TRIANGLES: 4,
+      UNSIGNED_SHORT: 0x1403,
+      viewport: vi.fn(),
+      clearColor: vi.fn(),
+      clear: vi.fn(),
+      isContextLost: () => false,
+      readPixels(
+        _x: number,
+        _y: number,
+        _w: number,
+        _h: number,
+        _f: number,
+        _t: number,
+        dst: Uint8Array,
+      ) {
+        dst.fill(255);
+      },
+    } as unknown as WebGL2RenderingContext;
+    const drawState = {
+      widthPx: 32,
+      heightPx: 32,
+      widthNorm: 1,
+      heightNorm: 1,
+      clearRgba: { r: 0, g: 0, b: 0, a: 1 },
+      transform: { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 },
+      programState: null as never,
+      bufferManager: { getInstanceCount: () => 0 },
+      atlasTexture: null as never,
+      sourceTexture: null,
+      residualProgram: null,
+      residualTexture: null,
+      shouldRenderResidual: false,
+      residualStrength: 0,
+      residualVibrance: 1,
+      colorVibrance: 1,
+    } as unknown as Parameters<typeof renderExportWebGL2FrameToRgba>[1];
+
+    const out = renderExportWebGL2FrameToRgba(mockGl, drawState, 0, scratchA);
+    expect(out.rgba.buffer).not.toBe(scratchA.buffer!.buffer);
+    expect(scratchA.allocationCount).toBe(2);
+
+    // Simulating transfer of the returned output buffer leaves scratch completely intact
+    structuredClone(out.rgba.buffer, { transfer: [out.rgba.buffer] });
+    expect((scratchA.buffer!.buffer as { detached?: boolean }).detached ?? false).toBe(false);
+    const out2 = renderExportWebGL2FrameToRgba(mockGl, drawState, 16, scratchA);
+    expect(out2.rgba.byteLength).toBe(32 * 32 * 4);
+    expect(scratchA.allocationCount).toBe(2);
+
+    // Detached scratch buffer MUST throw loudly rather than be reused
+    const detachedBuf = scratchB.buffer!.buffer as ArrayBuffer;
+    structuredClone(detachedBuf, { transfer: [detachedBuf] });
+    expect(() => acquireExportReadbackScratchBuffer(scratchB, 32 * 32 * 4)).toThrow(/detached/i);
+
+    releaseExportReadbackScratchBuffer(scratchA);
+    releaseExportReadbackScratchBuffer(scratchB);
+    expect(scratchA.buffer).toBeNull();
+    expect(scratchB.buffer).toBeNull();
   });
 });

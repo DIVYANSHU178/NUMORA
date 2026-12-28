@@ -1,7 +1,61 @@
 import { expect, test } from '@playwright/test';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { build as viteBuild } from 'vite';
+
+const M7C3_CLASSIC_STUDIO_GIF_SHA256 =
+  '056447dae9ccb9a4c987da4277392507d5c0e392b9f47e8bed1b891c70152401';
+
+function countGifFramesAndDelays(bytes: Uint8Array): {
+  readonly frameCount: number;
+  readonly delaysCs: number[];
+  readonly hasNetscapeLoopZero: boolean;
+} {
+  let pos = 13;
+  if ((bytes[10]! & 0x80) !== 0) {
+    pos += 3 * (1 << ((bytes[10]! & 0x07) + 1));
+  }
+  let frameCount = 0;
+  const delaysCs: number[] = [];
+  let hasNetscapeLoopZero = false;
+  while (pos < bytes.byteLength) {
+    const intro = bytes[pos]!;
+    if (intro === 0x3b) break;
+    if (intro === 0x21) {
+      const label = bytes[pos + 1]!;
+      pos += 2;
+      if (label === 0xf9 && bytes[pos] === 4) {
+        delaysCs.push(bytes[pos + 2]! | (bytes[pos + 3]! << 8));
+      } else if (label === 0xff && bytes[pos] === 11) {
+        const appId = String.fromCharCode(...bytes.slice(pos + 1, pos + 12));
+        if (appId === 'NETSCAPE2.0' && bytes[pos + 12] === 3 && bytes[pos + 13] === 1) {
+          const loopCount = bytes[pos + 14]! | (bytes[pos + 15]! << 8);
+          hasNetscapeLoopZero = loopCount === 0;
+        }
+      }
+      while (pos < bytes.byteLength && bytes[pos] !== 0) {
+        pos += 1 + bytes[pos]!;
+      }
+      pos += 1;
+    } else if (intro === 0x2c) {
+      frameCount += 1;
+      const flags = bytes[pos + 9]!;
+      pos += 10;
+      if ((flags & 0x80) !== 0) {
+        pos += 3 * (1 << ((flags & 0x07) + 1));
+      }
+      pos += 1; // LZW min code size
+      while (pos < bytes.byteLength && bytes[pos] !== 0) {
+        pos += 1 + bytes[pos]!;
+      }
+      pos += 1;
+    } else {
+      break;
+    }
+  }
+  return { frameCount, delaysCs, hasNetscapeLoopZero };
+}
 
 interface ParityBundleMap {
   readonly files: Map<string, { readonly code: string; readonly contentType: string }>;
@@ -214,7 +268,14 @@ test.describe('NUMORA M7C-3 Export Encoding Integration E2E', () => {
     const gifBytes = new Uint8Array(await fs.readFile((await gifDl.path())!));
     expect(String.fromCharCode(...gifBytes.slice(0, 6))).toBe('GIF89a');
     expect(gifBytes[gifBytes.length - 1]).toBe(0x3b);
-    expect(gifBytes.byteLength).toBeGreaterThan(1_000_000);
+    expect(gifBytes.byteLength).toBe(4_072_964);
+    expect(crypto.createHash('sha256').update(gifBytes).digest('hex')).toBe(
+      M7C3_CLASSIC_STUDIO_GIF_SHA256,
+    );
+    const gifMeta = countGifFramesAndDelays(gifBytes);
+    expect(gifMeta.frameCount).toBe(98);
+    expect(gifMeta.hasNetscapeLoopZero).toBe(true);
+    expect(gifMeta.delaysCs.length).toBe(98);
 
     // 5. WebM via worker-side WebCodecs VideoFrame(canvas)
     await dialog.getByRole('button', { name: 'Export Another' }).click();
@@ -483,5 +544,117 @@ test.describe('NUMORA M7C-3 Export Encoding Integration E2E', () => {
       // Allow minimal premultiply/JPEG rounding tolerance on WebGL2 direct convertToBlob()
       expect(row.maxChannelDelta, `${row.name} max`).toBeLessThanOrEqual(3);
     }
+  });
+
+  test('M7C-4A GIF cancellation during bounded two-frame overlap cleans up both workers and restart produces exact M7C-3 SHA-256 parity', async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on('console', (m) => {
+      if (m.type() === 'error') consoleErrors.push(m.text());
+    });
+    page.on('pageerror', (e) => pageErrors.push(e.message));
+
+    await page.addInitScript(() => {
+      const g = window as unknown as {
+        m7c4a: {
+          renderWorkers: number;
+          renderTerminates: number;
+          gifWorkers: number;
+          gifTerminates: number;
+          workerErrors: string[];
+        };
+      };
+      g.m7c4a = {
+        renderWorkers: 0,
+        renderTerminates: 0,
+        gifWorkers: 0,
+        gifTerminates: 0,
+        workerErrors: [],
+      };
+      const NativeW = window.Worker;
+      window.Worker = class TrackedM7C4AWorker extends NativeW {
+        constructor(url: string | URL, opts?: WorkerOptions) {
+          super(url, opts);
+          const s = String(url);
+          if (s.includes('exportRender')) {
+            g.m7c4a.renderWorkers += 1;
+            const origTerm = this.terminate.bind(this);
+            this.terminate = () => {
+              g.m7c4a.renderTerminates += 1;
+              origTerm();
+            };
+            this.addEventListener('message', (ev) => {
+              const d = ev.data as { type?: string; message?: string };
+              if (d?.type === 'ERROR') g.m7c4a.workerErrors.push(`render:${d.message ?? ''}`);
+            });
+          } else if (s.includes('gifEncoder')) {
+            g.m7c4a.gifWorkers += 1;
+            const origTerm = this.terminate.bind(this);
+            this.terminate = () => {
+              g.m7c4a.gifTerminates += 1;
+              origTerm();
+            };
+            this.addEventListener('message', (ev) => {
+              const d = ev.data as { type?: string; message?: string };
+              if (d?.type === 'ERROR') g.m7c4a.workerErrors.push(`gif:${d.message ?? ''}`);
+            });
+          }
+        }
+      };
+    });
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await page.getByLabel('Toolbar quality tier').selectOption('LOW');
+    await page.locator('main').getByTestId('sample-portrait-classic-studio').click();
+    await page.getByTestId('source-preview-generate-cta').click();
+    await expect(page.getByTestId('portrait-webgl-canvas')).toHaveAttribute(
+      'data-pipeline-status',
+      'ACTIVE',
+      { timeout: 25_000 },
+    );
+
+    await page.getByRole('button', { name: 'Export', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Export Portrait' });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole('radio', { name: /GIF/i }).click();
+    await dialog.getByRole('button', { name: 'Preview', exact: true }).click();
+
+    // Start GIF export and cancel mid-pipeline
+    await dialog.getByRole('button', { name: 'Export GIF' }).click();
+    const cancelBtn = dialog.getByRole('button', { name: 'Cancel Export' });
+    await expect(cancelBtn).toBeVisible({ timeout: 10_000 });
+    await page.waitForTimeout(400);
+    await cancelBtn.click();
+    await expect(dialog.getByText(/cancelled/i)).toBeVisible({ timeout: 10_000 });
+
+    // Restart GIF export and verify exact byte-for-byte parity with M7C-3 baseline
+    await dialog.getByRole('button', { name: 'Export GIF' }).click();
+    await expect(dialog.getByText('Export Ready — GIF')).toBeVisible({ timeout: 60_000 });
+    const [gifDl] = await Promise.all([
+      page.waitForEvent('download'),
+      dialog.getByRole('button', { name: 'Download GIF' }).click(),
+    ]);
+    const gifBytes = new Uint8Array(await fs.readFile((await gifDl.path())!));
+    expect(crypto.createHash('sha256').update(gifBytes).digest('hex')).toBe(
+      M7C3_CLASSIC_STUDIO_GIF_SHA256,
+    );
+    const meta = countGifFramesAndDelays(gifBytes);
+    expect(meta.frameCount).toBe(98);
+    expect(meta.hasNetscapeLoopZero).toBe(true);
+
+    const stats = await page.evaluate(
+      () => (window as unknown as { m7c4a: Record<string, unknown> }).m7c4a,
+    );
+    expect(stats['renderWorkers']).toBe(2);
+    expect(stats['renderTerminates']).toBe(2);
+    expect(stats['gifWorkers']).toBe(2);
+    expect(stats['gifTerminates']).toBe(2);
+    expect(stats['workerErrors']).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
   });
 });
