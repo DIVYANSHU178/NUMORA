@@ -1,10 +1,11 @@
-import { GIFEncoder, quantize, type GifEncoderInstance, type GifPalette } from 'gifenc';
+import { GIFEncoder, type GifEncoderInstance, type GifPalette } from 'gifenc';
 import {
   applyPaletteFastExact,
   areRgbaFramesEqual,
   computeInitialGifStreamCapacity,
   createGifPaletteLutCache,
 } from './gifPaletteMap';
+import { createSoaPnnQuantizer, type SoaPnnQuantizer } from './gifQuantizer';
 import { compositeRgbaOverSolidBackground } from './rasterEncoder';
 
 export const GIF89A_HEADER = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] as const;
@@ -265,6 +266,8 @@ interface ActiveGifJobState {
   encodedFrames: number;
   /** M7C-5A (H3): Per-job reusable Int32Array(65536) palette lookup table. */
   paletteLut: Int32Array | null;
+  /** M7C-6B: Per-job reusable exact SoA TypedArray PNN quantizer. */
+  quantizer: SoaPnnQuantizer | null;
   /** M7C-5A (H7): Exact consecutive duplicate frame cache (zero-loss LZW block reuse). */
   lastFrameRgba: Uint8ClampedArray | null;
   lastColorTableBits: number;
@@ -356,6 +359,14 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
       activeJob.gif = null;
     }
     if (activeJob) {
+      if (activeJob.quantizer) {
+        try {
+          activeJob.quantizer.dispose();
+        } catch {
+          // Ignore teardown exceptions
+        }
+        activeJob.quantizer = null;
+      }
       activeJob.paletteLut = null;
       activeJob.lastFrameRgba = null;
       activeJob.lastColorTableBytes = null;
@@ -407,10 +418,11 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
     job.lastFrameRgba.set(rgba);
 
     const paletteLut = job.paletteLut ?? (job.paletteLut = createGifPaletteLutCache());
+    const quantizer = job.quantizer ?? (job.quantizer = createSoaPnnQuantizer());
     const preWriteLen = gif.bytesView().byteLength;
 
     if (job.transparentBackground) {
-      const palette = quantize(rgba, job.maxColors, {
+      const palette = quantizer.quantize(rgba, job.maxColors, {
         format: 'rgba4444',
         oneBitAlpha: 127,
         clearAlpha: true,
@@ -459,7 +471,7 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
         : compositeRgbaOverSolidBackground(rgba, job.backgroundHexColor, {
             inPlace: true,
           });
-      const palette = quantize(opaqueRgba, job.maxColors, { format: 'rgb565' });
+      const palette = quantizer.quantize(opaqueRgba, job.maxColors, { format: 'rgb565' });
       const indexed = applyPaletteFastExact(opaqueRgba, palette, 'rgb565', paletteLut);
 
       gif.writeFrame(indexed, job.widthPx, job.heightPx, {
@@ -557,6 +569,7 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
             gif,
             encodedFrames: 0,
             paletteLut: createGifPaletteLutCache(),
+            quantizer: createSoaPnnQuantizer(),
             lastFrameRgba: null,
             lastColorTableBits: 0,
             lastColorTableBytes: null,
