@@ -4,7 +4,55 @@ import {
   type ExportFormat,
   type FormatCapabilityStatus,
 } from './exportTypes';
+import { resolveTargetVideoBitrateBps } from './animationEncoder';
 import { MP4_AVC_CODEC_PROFILES, WEBM_WEBCODECS_CODEC_PROFILES } from './videoCodecPipeline';
+
+export interface VideoCapabilityProbeTarget {
+  readonly widthPx: number;
+  readonly heightPx: number;
+  readonly fps: number;
+  readonly bitrateBps?: number | undefined;
+}
+
+export interface DetectExportCapabilitiesOptions {
+  readonly mp4Target?: VideoCapabilityProbeTarget | undefined;
+  readonly refreshMp4Cache?: boolean | undefined;
+}
+
+export interface Mp4DimensionProbeResult {
+  readonly supported: boolean;
+  readonly entries: ReadonlyArray<{
+    readonly mimeType: string;
+    readonly supported: boolean;
+    readonly source: 'videoEncoder';
+  }>;
+  readonly supportedMimeTypes: readonly string[];
+  readonly reason: string;
+  readonly widthPx: number;
+  readonly heightPx: number;
+  readonly fps: number;
+  readonly bitrateBps: number;
+  readonly cacheHit: boolean;
+}
+
+const BASELINE_VIDEO_PROBE_WIDTH = 640;
+const BASELINE_VIDEO_PROBE_HEIGHT = 640;
+const BASELINE_VIDEO_PROBE_FPS = 30;
+const BASELINE_VIDEO_PROBE_BITRATE_BPS = 1_500_000;
+const MAX_MP4_PROBE_CACHE_ENTRIES = 64;
+
+interface Mp4ProbeCacheValue {
+  readonly supported: boolean;
+  readonly entries: ReadonlyArray<{
+    readonly mimeType: string;
+    readonly supported: boolean;
+    readonly source: 'videoEncoder';
+  }>;
+  readonly supportedMimeTypes: readonly string[];
+  readonly reason: string;
+}
+
+const mp4ProbeCacheByEncoder = new WeakMap<object, Map<string, Mp4ProbeCacheValue>>();
 
 export interface CapabilityProbeEnvironment {
   readonly hasDocument?: boolean | undefined;
@@ -179,13 +227,24 @@ function probeMediaRecorderMime(
 }
 
 /**
- * Probes an ordered list of WebCodecs configurations at baseline 640x640 @ 30 FPS,
- * short-circuiting on the first supported codec without throwing on rejections.
- * Passing baseline detection does not guarantee support for every target dimension (encoders validate exact sizes).
+ * Probes an ordered list of WebCodecs configurations at the specified dimensions/FPS/bitrate
+ * (defaulting to baseline 640x640 @ 30 FPS), short-circuiting on the first supported codec
+ * without throwing on rejections.
  */
 async function probeOrderedWebCodecsCodecs(
   videoEncoder: CapabilityProbeEnvironment['videoEncoderClass'],
   codecs: readonly string[],
+  config: {
+    readonly width: number;
+    readonly height: number;
+    readonly bitrate: number;
+    readonly framerate: number;
+  } = {
+    width: BASELINE_VIDEO_PROBE_WIDTH,
+    height: BASELINE_VIDEO_PROBE_HEIGHT,
+    bitrate: BASELINE_VIDEO_PROBE_BITRATE_BPS,
+    framerate: BASELINE_VIDEO_PROBE_FPS,
+  },
 ): Promise<{
   readonly supported: boolean;
   readonly entries: ReadonlyArray<{
@@ -211,10 +270,10 @@ async function probeOrderedWebCodecsCodecs(
     try {
       const result = await videoEncoder.isConfigSupported({
         codec,
-        width: 640,
-        height: 640,
-        bitrate: 1_500_000,
-        framerate: 30,
+        width: config.width,
+        height: config.height,
+        bitrate: config.bitrate,
+        framerate: config.framerate,
       });
       isSupported = Boolean(result?.supported);
     } catch {
@@ -229,10 +288,194 @@ async function probeOrderedWebCodecsCodecs(
   return { supported: false, entries };
 }
 
+function resolveMp4ProbeBitrate(target: VideoCapabilityProbeTarget): number {
+  if (
+    typeof target.bitrateBps === 'number' &&
+    Number.isFinite(target.bitrateBps) &&
+    target.bitrateBps > 0
+  ) {
+    return Math.round(target.bitrateBps);
+  }
+  return resolveTargetVideoBitrateBps(target.widthPx, target.heightPx, target.fps, {
+    format: 'MP4',
+    widthPx: target.widthPx,
+    heightPx: target.heightPx,
+    background: { mode: 'solid', hexColor: '#07080B' },
+    animated: true,
+    formatOptions: {
+      video: { fps: target.fps as 15 | 24 | 30 | 60 },
+    },
+  });
+}
+
+function readMp4Cache(
+  videoEncoder: object | undefined,
+  key: string,
+): Mp4ProbeCacheValue | undefined {
+  if (!videoEncoder) {
+    return undefined;
+  }
+  return mp4ProbeCacheByEncoder.get(videoEncoder)?.get(key);
+}
+
+function writeMp4Cache(
+  videoEncoder: object | undefined,
+  key: string,
+  value: Mp4ProbeCacheValue,
+): void {
+  if (!videoEncoder) {
+    return;
+  }
+  let map = mp4ProbeCacheByEncoder.get(videoEncoder);
+  if (!map) {
+    map = new Map<string, Mp4ProbeCacheValue>();
+    mp4ProbeCacheByEncoder.set(videoEncoder, map);
+  }
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= MAX_MP4_PROBE_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
+  map.set(key, value);
+}
+
+/**
+ * Dimension-aware MP4 (H.264/AVC) WebCodecs capability probe.
+ * - Immediately rejects invalid or odd pixel dimensions without calling `VideoEncoder.isConfigSupported()`.
+ * - Uses a bounded per-encoder cache keyed by exact dimensions, FPS, and bitrate.
+ * - Does not replace the encoder's independent pre-encode verification in `mp4Encoder.ts`.
+ */
+export async function probeMp4DimensionSupport(
+  env: CapabilityProbeEnvironment = resolveDefaultEnvironment(),
+  target: VideoCapabilityProbeTarget,
+  options: { readonly bypassCache?: boolean | undefined } = {},
+): Promise<Mp4DimensionProbeResult> {
+  const { widthPx, heightPx, fps } = target;
+
+  if (
+    !Number.isFinite(widthPx) ||
+    !Number.isFinite(heightPx) ||
+    !Number.isInteger(widthPx) ||
+    !Number.isInteger(heightPx) ||
+    widthPx <= 0 ||
+    heightPx <= 0
+  ) {
+    return {
+      supported: false,
+      entries: [],
+      supportedMimeTypes: [],
+      reason: 'MP4 pixel dimensions must be positive integers.',
+      widthPx,
+      heightPx,
+      fps,
+      bitrateBps: 0,
+      cacheHit: false,
+    };
+  }
+
+  if (!Number.isFinite(fps) || fps <= 0) {
+    return {
+      supported: false,
+      entries: [],
+      supportedMimeTypes: [],
+      reason: 'MP4 frame rate must be a positive number.',
+      widthPx,
+      heightPx,
+      fps,
+      bitrateBps: 0,
+      cacheHit: false,
+    };
+  }
+
+  if (widthPx % 2 !== 0 || heightPx % 2 !== 0) {
+    return {
+      supported: false,
+      entries: [],
+      supportedMimeTypes: [],
+      reason: `MP4 H.264/AVC requires even pixel dimensions (currently ${widthPx}×${heightPx}).`,
+      widthPx,
+      heightPx,
+      fps,
+      bitrateBps: 0,
+      cacheHit: false,
+    };
+  }
+
+  const bitrateBps = resolveMp4ProbeBitrate(target);
+  const videoEncoder = env.videoEncoderClass;
+  if (!videoEncoder || typeof videoEncoder.isConfigSupported !== 'function') {
+    return {
+      supported: false,
+      entries: MP4_AVC_CODEC_PROFILES.map((codec) => ({
+        mimeType: codec,
+        supported: false,
+        source: 'videoEncoder' as const,
+      })),
+      supportedMimeTypes: [],
+      reason: 'WebCodecs VideoEncoder or Canvas/Blob APIs are unavailable in this environment.',
+      widthPx,
+      heightPx,
+      fps,
+      bitrateBps,
+      cacheHit: false,
+    };
+  }
+
+  const cacheKey = `${widthPx}x${heightPx}@${fps}:${bitrateBps}`;
+  const encoderCacheKey = videoEncoder as object;
+  if (!options.bypassCache) {
+    const cached = readMp4Cache(encoderCacheKey, cacheKey);
+    if (cached) {
+      return {
+        ...cached,
+        widthPx,
+        heightPx,
+        fps,
+        bitrateBps,
+        cacheHit: true,
+      };
+    }
+  }
+
+  const probed = await probeOrderedWebCodecsCodecs(videoEncoder, MP4_AVC_CODEC_PROFILES, {
+    width: widthPx,
+    height: heightPx,
+    bitrate: bitrateBps,
+    framerate: fps,
+  });
+  const supportedMimeTypes = probed.entries
+    .filter((entry) => entry.supported && entry.mimeType.startsWith('avc1.'))
+    .map((entry) => `video/mp4;codecs=${entry.mimeType}`);
+  const reason = probed.supported
+    ? 'Ready.'
+    : `No supported MP4/H.264 WebCodecs AVC codec reported for ${widthPx}×${heightPx} at ${fps} FPS.`;
+
+  const cacheValue: Mp4ProbeCacheValue = {
+    supported: probed.supported,
+    entries: probed.entries,
+    supportedMimeTypes,
+    reason,
+  };
+  writeMp4Cache(encoderCacheKey, cacheKey, cacheValue);
+
+  return {
+    ...cacheValue,
+    widthPx,
+    heightPx,
+    fps,
+    bitrateBps,
+    cacheHit: false,
+  };
+}
+
 function buildFormatStatusMap(
   apis: ExportCapabilitiesSnapshot['browserApis'],
   codecs: ExportCapabilitiesSnapshot['codecs'],
   implementedExporters: ReadonlySet<ExportFormat>,
+  mp4MissingCodecReason = 'No supported MP4/H.264 WebCodecs AVC codec reported by this browser.',
 ): Readonly<Record<ExportFormat, FormatCapabilityStatus>> {
   const hasDownloadPrimitives = apis.blob && apis.objectUrl;
   const hasRasterEncoderApi = apis.canvas2d && (apis.canvasToBlob || apis.offscreenConvertToBlob);
@@ -341,7 +584,7 @@ function buildFormatStatusMap(
       codecs.webCodecsAvc,
       mp4SupportedMimes,
       'WebCodecs VideoEncoder or Canvas/Blob APIs are unavailable in this environment.',
-      'No supported MP4/H.264 WebCodecs AVC codec reported by this browser.',
+      mp4MissingCodecReason,
     ),
     GIF: makeEntry(
       'GIF',
@@ -428,19 +671,31 @@ export function detectSyncExportCapabilities(
 /**
  * Full async capability probe verifying both MediaRecorder MIME types and
  * WebCodecs `VideoEncoder.isConfigSupported` without guessing support from API presence alone.
+ * When `options.mp4Target` is provided, MP4 AVC capability is probed at the exact target
+ * dimensions/FPS (with immediate odd-dimension rejection and bounded caching).
  */
 export async function detectExportCapabilitiesAsync(
   env: CapabilityProbeEnvironment = resolveDefaultEnvironment(),
   implementedExporters: readonly ExportFormat[] = IMPLEMENTED_EXPORT_FORMATS,
+  options: DetectExportCapabilitiesOptions = {},
 ): Promise<ExportCapabilitiesSnapshot> {
   const syncSnap = detectSyncExportCapabilities(env, implementedExporters);
+  const avcPromise = options.mp4Target
+    ? probeMp4DimensionSupport(env, options.mp4Target, {
+        bypassCache: options.refreshMp4Cache,
+      })
+    : probeOrderedWebCodecsCodecs(env.videoEncoderClass, MP4_AVC_CODEC_PROFILES).then((res) => ({
+        ...res,
+        reason: 'No supported MP4/H.264 WebCodecs AVC codec reported by this browser.',
+      }));
+
   const [vp8Probe, vp9Probe, avcProbe] = await Promise.all([
     probeOrderedWebCodecsCodecs(env.videoEncoderClass, ['vp8']),
     probeOrderedWebCodecsCodecs(
       env.videoEncoderClass,
       WEBM_WEBCODECS_CODEC_PROFILES.filter((c) => c.startsWith('vp09')),
     ),
-    probeOrderedWebCodecsCodecs(env.videoEncoderClass, MP4_AVC_CODEC_PROFILES),
+    avcPromise,
   ]);
 
   const codecs: ExportCapabilitiesSnapshot['codecs'] = {
@@ -458,7 +713,12 @@ export async function detectExportCapabilitiesAsync(
     ],
   };
 
-  const formats = buildFormatStatusMap(syncSnap.browserApis, codecs, new Set(implementedExporters));
+  const formats = buildFormatStatusMap(
+    syncSnap.browserApis,
+    codecs,
+    new Set(implementedExporters),
+    avcProbe.supported ? undefined : avcProbe.reason,
+  );
   for (const fmt of ALL_EXPORT_FORMATS) {
     if (!formats[fmt]) {
       throw new Error(`Capability map missing format ${fmt}`);

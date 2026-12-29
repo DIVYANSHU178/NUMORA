@@ -544,7 +544,7 @@ export function createGifWorkerRuntime(deps: GifWorkerRuntimeDeps): GifWorkerRun
       }
 
       if (req.type === 'INIT') {
-        if (activeJob && activeJob.jobId !== req.jobId) {
+        if (activeJob) {
           releaseActiveJob();
         }
         try {

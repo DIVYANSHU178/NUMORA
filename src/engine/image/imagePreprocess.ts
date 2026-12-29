@@ -206,34 +206,39 @@ export function extractCroppedRgbaFromBitmap(
 
     if (typeof OffscreenCanvas !== 'undefined') {
       const canvas = new OffscreenCanvas(dims.analysisWidth, dims.analysisHeight);
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) {
-        throw new Error('Failed to obtain OffscreenCanvas 2D context for image preprocessing.');
+      try {
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) {
+          throw new Error('Failed to obtain OffscreenCanvas 2D context for image preprocessing.');
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.clearRect(0, 0, dims.analysisWidth, dims.analysisHeight);
+        ctx.drawImage(
+          bitmap,
+          dims.sourceX,
+          dims.sourceY,
+          dims.sourceWidth,
+          dims.sourceHeight,
+          0,
+          0,
+          dims.analysisWidth,
+          dims.analysisHeight,
+        );
+        const imageData = ctx.getImageData(0, 0, dims.analysisWidth, dims.analysisHeight);
+        if (exposureEV !== 0) {
+          applyExposureToRgbaInPlace(imageData.data, exposureEV);
+        }
+        return {
+          width: dims.analysisWidth,
+          height: dims.analysisHeight,
+          aspectRatio: dims.aspectRatio,
+          rgbaPixels: imageData.data,
+        };
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
       }
-      ctx.imageSmoothingEnabled = true;
-      ctx.imageSmoothingQuality = 'high';
-      ctx.clearRect(0, 0, dims.analysisWidth, dims.analysisHeight);
-      ctx.drawImage(
-        bitmap,
-        dims.sourceX,
-        dims.sourceY,
-        dims.sourceWidth,
-        dims.sourceHeight,
-        0,
-        0,
-        dims.analysisWidth,
-        dims.analysisHeight,
-      );
-      const imageData = ctx.getImageData(0, 0, dims.analysisWidth, dims.analysisHeight);
-      if (exposureEV !== 0) {
-        applyExposureToRgbaInPlace(imageData.data, exposureEV);
-      }
-      return {
-        width: dims.analysisWidth,
-        height: dims.analysisHeight,
-        aspectRatio: dims.aspectRatio,
-        rgbaPixels: imageData.data,
-      };
     }
 
     if (typeof document !== 'undefined') {

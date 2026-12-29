@@ -42,7 +42,11 @@ export {
   IMPLEMENTED_EXPORT_FORMATS,
   detectExportCapabilitiesAsync,
   detectSyncExportCapabilities,
+  probeMp4DimensionSupport,
   type CapabilityProbeEnvironment,
+  type DetectExportCapabilitiesOptions,
+  type Mp4DimensionProbeResult,
+  type VideoCapabilityProbeTarget,
 } from './exportCapabilities';
 
 export {

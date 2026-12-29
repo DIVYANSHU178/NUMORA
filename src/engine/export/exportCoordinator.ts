@@ -2,6 +2,7 @@ import { CANONICAL_ANIMATION_DURATION_MS, type ExportFormat } from '../../types/
 import {
   detectExportCapabilitiesAsync,
   type CapabilityProbeEnvironment,
+  type DetectExportCapabilitiesOptions,
 } from './exportCapabilities';
 import { ensureAnimatedCompositionTrajectories } from './animationEncoder';
 import { isMimeCompatibleWithFormat, sanitizeDownloadFilename } from './exportDownload';
@@ -45,7 +46,10 @@ export interface ExportCoordinatorOptions {
 export interface ExportCoordinator {
   subscribe(listener: (snapshot: ExportJobSnapshot) => void): () => void;
   getSnapshot(): ExportJobSnapshot;
-  getCapabilities(refresh?: boolean): Promise<ExportCapabilitiesSnapshot>;
+  getCapabilities(
+    refresh?: boolean,
+    probeOptions?: DetectExportCapabilitiesOptions,
+  ): Promise<ExportCapabilitiesSnapshot>;
   startExport(
     request: ExportRequest,
     compositionInput: ExportCompositionInput | null | undefined,
@@ -163,6 +167,7 @@ export function createExportCoordinator(options: ExportCoordinatorOptions = {}):
   let activeRegistry: ExportResourceRegistry | null = null;
   let snapshot: ExportJobSnapshot = IDLE_SNAPSHOT;
   let cachedCapabilities: ExportCapabilitiesSnapshot | null = null;
+  let cachedCapabilitiesKey: string | null = null;
   const listeners = new Set<(next: ExportJobSnapshot) => void>();
 
   const emitSnapshot = (next: ExportJobSnapshot): void => {
@@ -178,15 +183,27 @@ export function createExportCoordinator(options: ExportCoordinatorOptions = {}):
     status === 'RENDERING' ||
     status === 'ENCODING';
 
-  const getCapabilities = async (refresh = false): Promise<ExportCapabilitiesSnapshot> => {
+  const getCapabilities = async (
+    refresh = false,
+    probeOptions?: DetectExportCapabilitiesOptions,
+  ): Promise<ExportCapabilitiesSnapshot> => {
     if (disposed) {
       throw new ExportError('DISPOSED', 'ExportCoordinator has been disposed.');
     }
-    if (!cachedCapabilities || refresh) {
+    const target = probeOptions?.mp4Target;
+    const requestedKey = target
+      ? `${target.widthPx}x${target.heightPx}@${target.fps}:${target.bitrateBps ?? 'auto'}`
+      : 'baseline';
+    if (!cachedCapabilities || refresh || cachedCapabilitiesKey !== requestedKey) {
       cachedCapabilities = await detectExportCapabilitiesAsync(
         options.capabilityEnvironment,
         Array.from(encoderMap.keys()),
+        {
+          mp4Target: target,
+          refreshMp4Cache: refresh || probeOptions?.refreshMp4Cache,
+        },
       );
+      cachedCapabilitiesKey = requestedKey;
     }
     return cachedCapabilities;
   };

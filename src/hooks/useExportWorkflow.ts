@@ -3,6 +3,7 @@ import {
   createExportCoordinator,
   type ExportCoordinator,
 } from '../engine/export/exportCoordinator';
+import type { VideoCapabilityProbeTarget } from '../engine/export/exportCapabilities';
 import {
   initiateBlobDownload,
   type InitiatedDownloadReceipt,
@@ -274,6 +275,8 @@ export function useExportWorkflow({
 }: UseExportWorkflowOptions): UseExportWorkflowResult {
   const coordinatorRef = useRef<ExportCoordinator | null>(null);
   const receiptRef = useRef<InitiatedDownloadReceipt | null>(null);
+  const probeSeqRef = useRef(0);
+  const didOpenRefreshRef = useRef(false);
   const [capabilities, setCapabilities] = useState<ExportCapabilitiesSnapshot | null>(null);
   const [isProbingCapabilities, setIsProbingCapabilities] = useState(false);
   const [jobSnapshot, setJobSnapshot] = useState<ExportJobSnapshot>(IDLE_JOB_SNAPSHOT);
@@ -300,25 +303,45 @@ export function useExportWorkflow({
     return coordinatorRef.current;
   }, [createCoordinatorFn]);
 
+  const mp4ProbeTarget = useMemo<VideoCapabilityProbeTarget | undefined>(() => {
+    if (state.exportDraft.format !== 'MP4') {
+      return undefined;
+    }
+    return {
+      widthPx: state.exportDraft.widthPx,
+      heightPx: state.exportDraft.heightPx,
+      fps: state.exportDraft.videoFps,
+    };
+  }, [
+    state.exportDraft.format,
+    state.exportDraft.widthPx,
+    state.exportDraft.heightPx,
+    state.exportDraft.videoFps,
+  ]);
+
   const refreshCapabilities = useCallback(async () => {
     const coord = ensureCoordinator();
     if (!coord) {
       return;
     }
+    const seq = ++probeSeqRef.current;
     setIsProbingCapabilities(true);
     try {
-      const snap = await coord.getCapabilities(true);
-      if (coordinatorRef.current === coord) {
+      const snap = await coord.getCapabilities(
+        true,
+        mp4ProbeTarget ? { mp4Target: mp4ProbeTarget, refreshMp4Cache: true } : undefined,
+      );
+      if (probeSeqRef.current === seq && coordinatorRef.current === coord) {
         setCapabilities(snap);
       }
     } catch {
       // Fall back cleanly to sync snapshot if probe is interrupted during unmount
     } finally {
-      if (coordinatorRef.current === coord) {
+      if (probeSeqRef.current === seq && coordinatorRef.current === coord) {
         setIsProbingCapabilities(false);
       }
     }
-  }, [ensureCoordinator]);
+  }, [ensureCoordinator, mp4ProbeTarget]);
 
   // Subscribe cleanly while dialog is mounted; enforce close/unmount cancellation policy so active work never leaks.
   useEffect(() => {
@@ -327,6 +350,8 @@ export function useExportWorkflow({
     }
 
     if (!isOpen) {
+      didOpenRefreshRef.current = false;
+      probeSeqRef.current += 1;
       const coord = coordinatorRef.current;
       if (coord) {
         coord.cancelCurrentExport();
@@ -348,11 +373,30 @@ export function useExportWorkflow({
       setJobSnapshot(snap);
     });
 
+    return () => {
+      unsubscribe();
+    };
+  }, [isOpen, ensureCoordinator]);
+
+  // Probe capabilities on dialog open and re-probe MP4 only when target MP4 dimensions or FPS change.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !isOpen) {
+      return;
+    }
+    const coord = ensureCoordinator();
+    if (!coord) {
+      return;
+    }
+
+    const seq = ++probeSeqRef.current;
+    const shouldRefresh = !didOpenRefreshRef.current;
+    didOpenRefreshRef.current = true;
+
     let cancelled = false;
     void coord
-      .getCapabilities(true)
+      .getCapabilities(shouldRefresh, mp4ProbeTarget ? { mp4Target: mp4ProbeTarget } : undefined)
       .then((snap) => {
-        if (!cancelled) {
+        if (!cancelled && probeSeqRef.current === seq && coordinatorRef.current === coord) {
           setCapabilities(snap);
         }
       })
@@ -360,16 +404,15 @@ export function useExportWorkflow({
         // Sync probe state remains intact
       })
       .finally(() => {
-        if (!cancelled) {
+        if (!cancelled && probeSeqRef.current === seq && coordinatorRef.current === coord) {
           setIsProbingCapabilities(false);
         }
       });
 
     return () => {
       cancelled = true;
-      unsubscribe();
     };
-  }, [isOpen, ensureCoordinator]);
+  }, [isOpen, ensureCoordinator, mp4ProbeTarget]);
 
   useEffect(() => {
     return () => {

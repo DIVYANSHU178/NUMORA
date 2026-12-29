@@ -296,7 +296,7 @@ export function ExportFormatSettings({
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9BA3B4]">
               <span>
                 {mp4Cap?.usable
-                  ? `H.264/AVC compatibility: ${mp4Cap.supportedMimeTypes.join(', ')} (640p probe baseline; final encode probes target dimensions).`
+                  ? `H.264/AVC compatibility: ${mp4Cap.supportedMimeTypes.join(', ')} (probed at ${draft.widthPx}×${draft.heightPx} @ ${draft.videoFps} fps; final encode re-verifies).`
                   : `MP4 unavailable: ${mp4Cap?.reason ?? 'WebCodecs H.264 unavailable in this browser.'}`}
               </span>
               {!mp4Cap?.usable && webmCap?.usable ? (
